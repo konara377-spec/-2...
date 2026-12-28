@@ -1,0 +1,1575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SRI PADA – The Pilgrimage</title>
+<meta name="claude:search" content="SRI PADA – The Pilgrimage is a 3D browser game about climbing Adam’s Peak in Sri Lanka. Drive to the mountain, walk the stairs, talk with pilgrims and ring the bell at the summit. Played with keyboard and mouse.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+body{margin:0;overflow:hidden;background:#0d1b2a;color:#f6ecd2;font:15px Georgia,serif}
+canvas{display:block}
+.screen{position:fixed;inset:0;display:none;flex-direction:column;justify-content:center;align-items:flex-start;gap:10px;padding:0 8vw;background:linear-gradient(90deg,#0d1b2aee,#0d1b2a33)}
+h1{font-size:64px;margin:0;color:#f2b84b}
+button,select{font:18px Georgia,serif;background:#7a2e1dcc;color:#f6ecd2;border:1px solid #f2b84b;padding:9px 22px;min-width:260px;cursor:pointer}
+button:hover,button:focus{background:#a8442a}
+#hud div{position:fixed;text-shadow:0 1px 3px #000}
+#mission{top:14px;left:16px;max-width:360px}
+#prompt{bottom:90px;width:100%;text-align:center;font-size:19px}
+#info{bottom:12px;left:16px}
+#map{position:fixed;right:14px;top:14px;border:2px solid #f2b84b;border-radius:50%;background:#1f3d2b}
+</style>
+</head>
+<body>
+<div id="note" style="position:fixed;z-index:5;bottom:24px;width:100%;text-align:center;color:#ffd23f"></div>
+<div id="hud" hidden>
+  <div id="mission"></div><div id="prompt"></div><div id="info"></div>
+  <canvas id="map" width="180" height="180"></canvas>
+</div>
+<div class="screen" id="main">
+  <h1>SRI PADA</h1><p>The Pilgrimage · ශ්‍රී පාද වන්දනාව</p>
+  <button data-a="new">New Game</button>
+  <button data-a="continue">Continue</button>
+  <button data-a="locations">Location Selection</button>
+  <button data-a="settings">Settings</button>
+</div>
+<div class="screen" id="locations">
+  <h2>Choose your route</h2>
+  <button data-a="r0">Nallathanniya (Hatton)</button>
+  <button data-a="r1">Ratnapura</button>
+  <button data-a="main">Back</button>
+</div>
+<div class="screen" id="settings">
+  <h2>Settings</h2>
+  <label>Graphics <select id="quality"><option>Low</option><option selected>Medium</option><option>High</option><option>Ultra</option></select></label>
+  <label>Weather <select id="weather"><option>Auto</option><option>Clear</option><option>Mist</option><option>Rain</option></select></label>
+  <label>Sound <select id="sound"><option>On</option><option>Off</option></select></label>
+  <button data-a="back">Back</button>
+</div>
+<div class="screen" id="pause">
+  <h2>Paused</h2>
+  <p>WASD move · Shift run · Space jump · E interact / car · V camera · G drone (Space up, C down)<br>Drag mouse to look · T skip 3 hours · Esc pause</p>
+  <button data-a="resume">Resume</button>
+  <button data-a="save">Save Game</button>
+  <button data-a="continue">Load Game</button>
+  <button data-a="settings">Settings</button>
+  <button data-a="main">Main Menu</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+var T = THREE, $ = id => document.getElementById(id), V = (x, y, z) => new T.Vector3(x, y, z);
+const notify = m => { const n = $('note'); n.textContent = m; clearTimeout(n.t); n.t = setTimeout(() => n.textContent = '', 3000); };
+const phone = matchMedia('(pointer: coarse)').matches;
+const PRESETS = { Low: [0.6, 1800, 8, false, 900], Medium: [1, 7000, 30, false, 1200], High: [1.25, 10000, 50, true, 1500], Ultra: [2, 14000, 90, true, 2000] };
+const renderer = new T.WebGLRenderer({ antialias: !phone });
+document.body.prepend(renderer.domElement);
+const scene = new T.Scene(), camera = new T.PerspectiveCamera(65, 1, 0.3, 2500);
+scene.background = new T.Color(); scene.fog = new T.Fog(0x99bbdd, 80, 700);
+const hemi = new T.HemisphereLight(0xe4f3ff, 0x7a9a55, 0.9), sun = new T.DirectionalLight(0xffffff, 1);
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -60, right: 60, top: 60, bottom: -60, far: 400 });
+scene.add(hemi, sun, sun.target);
+function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize);
+
+// Terrain
+const height = (x, z) => {
+  let r = Math.hypot(x, z);
+  if (r <= 24) r = 22;
+  else if (r < 332) { // flat ledges under the stairs, cliffs between them
+    const u = (((Math.atan2(z, x) - Math.atan2(0.6, 1)) / 6.28318) % 1 + 1) % 1, s = (330 - r) / 30.5 - 2 * u, w = 0.262, f = Math.max(0, Math.min(1, (s - Math.floor(s) - w) / (1 - 2 * w)));
+    r = 330 - 30.5 * (Math.floor(s) + f + 2 * u);
+  }
+  return 440 * Math.pow(Math.max(0, 1 - r / 420), 1.6);
+};
+const mats = {};
+const mat = c => mats[c] || (mats[c] = new T.MeshLambertMaterial({ color: c }));
+function mesh(geo, c, x = 0, y = 0, z = 0, parent = scene) {
+  const m = new T.Mesh(geo, mat(c)); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; parent.add(m); return m;
+}
+const box = (w, h, d) => new T.BoxGeometry(w, h, d), cyl = (a, b, h, s = 8) => new T.CylinderGeometry(a, b, h, s);
+const ground = new T.PlaneGeometry(1400, 1400, phone ? 220 : 300, phone ? 220 : 300).rotateX(-Math.PI / 2);
+const gp = ground.attributes.position;
+for (let i = 0; i < gp.count; i++) gp.setY(i, height(gp.getX(i), gp.getZ(i)));
+ground.computeVertexNormals();
+{ const col = [], c = new T.Color(), rockC = new T.Color(0x8b8a80);
+  for (let i = 0; i < gp.count; i++) { const x = gp.getX(i), z = gp.getZ(i), y = gp.getY(i); c.set(0x4f9e30).lerp(new T.Color(0x8cc84a), Math.random() * 0.6).lerp(rockC, Math.max(0, Math.min(1, (y - 180) / 200 + Math.sin(x * 0.09) * Math.sin(z * 0.07) * 0.6 - 0.15))); col.push(c.r, c.g, c.b); }
+  ground.setAttribute('color', new T.Float32BufferAttribute(col, 3)); }
+mesh(ground, 0xffffff).castShadow = false;
+scene.children[scene.children.length - 1].material = new T.MeshLambertMaterial({ vertexColors: true });
+for (let i = 0; i < 22; i++) { const a = i / 22 * 6.283, h = 110 + Math.random() * 150; mesh(cyl(8, 130 + Math.random() * 90, h, 9), [0x3f7a63, 0x4a7f8a, 0x35705a][i % 3], Math.cos(a) * 830, h / 2 - 5, Math.sin(a) * 830).castShadow = false; }
+
+// Routes: road (r 330-540) then stairs (r 24-330)
+const dirs = [V(1, 0, 0.6).normalize(), V(-1, 0, -0.6).normalize()];
+const names = ['Nallathanniya', 'Ratnapura'];
+const a0 = dirs.map(d => Math.atan2(d.z, d.x));
+const spiral = a0.map(a => { const out = []; let px, pz; for (let r = 330; r >= 22; r -= 0.02) { const th = a + (330 - r) / 61 * 6.28318, x = Math.cos(th) * r, z = Math.sin(th) * r; if (!out.length || Math.hypot(x - px, z - pz) >= 1) { out.push({ x, z, r, ry: Math.atan2(x - (px ?? x), z - (pz ?? z + 1)) }); px = x; pz = z; } } return out; });
+const pathDist = (x, z) => { const r = Math.hypot(x, z), th = Math.atan2(z, x); let best = 999; a0.forEach(a => { const u = (((th - a) / 6.28318) % 1 + 1) % 1; for (let n = -1; n < 6; n++) { const pr = 330 - 61 * (u + n); if (pr > 20) best = Math.min(best, Math.abs(r - pr)); } }); return best; };
+const idxAt = (k, r) => { let lo = 0, hi = spiral[k].length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (spiral[k][m].r > r) lo = m + 1; else hi = m; } return lo; };
+const onPath = (x, z) => { const r = Math.hypot(x, z); return (r < 330 && pathDist(x, z) < 7) || (r >= 325 && dirs.some(d => x * d.x + z * d.z > 0 && Math.abs(x * d.z - z * d.x) < 9)); };
+const solids = [];
+function instanced(geo, c, n) { const m = new T.InstancedMesh(geo, mat(c), n); scene.add(m); return m; }
+const dummy = new T.Object3D();
+function place(im, i, x, y, z, ry = 0, s = 1) { dummy.position.set(x, y, z); dummy.rotation.set(0, ry, 0); dummy.scale.setScalar(s); dummy.updateMatrix(); im.setMatrixAt(i, dummy.matrix); }
+
+function house(x, z, ry, label) {
+  const g = new T.Group(); g.position.set(x, height(x, z), z); g.rotation.y = ry; scene.add(g);
+  mesh(box(7, 3.4, 5), label ? 0xd9c7a0 : 0xe8e0cc, 0, 1.7, 0, g);
+  const roof = mesh(cyl(0.1, 5.6, 2.4, 4), 0xa14a2a, 0, 4.6, 0, g); roof.rotation.y = Math.PI / 4; roof.scale.z = 0.8;
+  mesh(box(1.3, 2.2, 0.2), 0x5a3218, -1.5, 1.1, 2.55, g);
+  mesh(box(2.2, 1.2, 0.2), 0x26333d, 1.5, 1.8, 2.55, g);
+  if (label) {
+    mesh(box(7.4, 0.15, 2), 0x2d6a8f, 0, 3, 3.4, g); mesh(box(5, 1, 0.8), 0x7b4a22, 0, 0.5, 3.6, g);
+    for (let i = 0; i < 7; i++) mesh(new T.SphereGeometry(0.22, 6, 5), [0xf2b84b, 0xc0392b, 0x7fae3a][i % 3], -2 + i * 0.65, 1.2, 3.6, g);
+  }
+  solids.push([x, z, 3.8]);
+}
+dirs.forEach((d, k) => {
+  const side = V(-d.z, 0, d.x), ry = Math.atan2(d.x, d.z);
+  for (let r = 330; r < 540; r += 4) mesh(box(9, 0.3, 4.2), 0x34363a, d.x * r, 0.1, d.z * r).rotation.y = ry;
+  const P = spiral[k], steps = instanced(box(5, 0.5, 1.2), 0x9a948a, P.length), posts = instanced(cyl(0.08, 0.08, 1.3, 5), 0xd8d0bc, Math.ceil(P.length / 8));
+  P.forEach((q, i) => { place(steps, i, q.x, height(q.x, q.z), q.z, q.ry); const lx = Math.cos(q.ry) * 2, lz = -Math.sin(q.ry) * 2; dummy.rotation.set(0, q.ry, Math.atan((height(q.x + lx, q.z + lz) - height(q.x - lx, q.z - lz)) / 4), 'YXZ'); dummy.updateMatrix(); steps.setMatrixAt(i, dummy.matrix); if (i % 8 === 0) { const x = q.x * (1 + 3 / q.r), z = q.z * (1 + 3 / q.r); place(posts, i / 8, x, height(x, z) + 0.6, z); } });
+  for (let i = 400; i < P.length - 200; i += 450) { const q = P[i], x = q.x * (1 + 8 / q.r), z = q.z * (1 + 8 / q.r); house(x, z, Math.atan2(q.x - x, q.z - z), true); }
+  [[345, 1], [358, -1], [372, 1], [388, -1]].forEach(([r, s], i) =>
+    house(d.x * r + side.x * s * 12, d.z * r + side.z * s * 12, Math.atan2(-side.x * s, -side.z * s), i % 2 === 0));
+  mesh(box(10, 0.3, 22), 0xb9895a, d.x * 440, 0.16, d.z * 440).rotation.y = ry;
+  // bridge rails
+  [-4.7, 4.7].forEach(o => mesh(box(0.4, 1.2, 22), 0xbdb3a0, d.x * 440 + side.x * o, 0.7, d.z * 440 + side.z * o).rotation.y = ry);
+});
+const river = mesh(new T.RingGeometry(432, 448, 100), 0x2f7f9f, 0, 0.12); river.rotation.x = -Math.PI / 2;
+
+// Waterfall with moving streaks
+const wc = document.createElement('canvas'); wc.width = wc.height = 64; const w2 = wc.getContext('2d');
+w2.fillStyle = '#8fc6d8'; w2.fillRect(0, 0, 64, 64); w2.fillStyle = '#fff';
+for (let i = 0; i < 70; i++) w2.fillRect(Math.random() * 64, Math.random() * 64, 2, 12);
+const fallTex = new T.CanvasTexture(wc); fallTex.wrapS = fallTex.wrapT = T.RepeatWrapping; fallTex.repeat.set(1, 3);
+for (let r = 150; r < 230; r += 8) {
+  const z = -r, y = height(0, z), y2 = height(0, z - 8);
+  const f = new T.Mesh(new T.PlaneGeometry(9, Math.hypot(8, y - y2)), new T.MeshBasicMaterial({ map: fallTex }));
+  f.position.set(0, (y + y2) / 2 + 1, z - 4); f.rotation.x = -Math.PI / 2 - Math.atan2(y - y2, 8); f.visible = false; scene.add(f);
+}
+
+// Flowing river, more waterfalls and rocks
+const riverTex = fallTex.clone(); riverTex.needsUpdate = true; riverTex.repeat.set(90, 90);
+river.material = new T.MeshPhongMaterial({ map: riverTex, color: 0x6fd0e8, shininess: 150, specular: 0xffffff });
+const rocks = instanced(new T.DodecahedronGeometry(1, 0), 0xffffff, 2600), shade = new T.Color(); let nr = 0;
+function rock(x, z, s) {
+  if (nr >= 2600 || onPath(x, z)) return;
+  place(rocks, nr, x, height(x, z) + s * 0.3, z, Math.random() * 6, s);
+  rocks.setColorAt(nr++, shade.set([0x8d8d88, 0x6f716c, 0xa8a294, 0x5d6b55][Math.floor(Math.random() * 4)]));
+  if (s > 1.8) solids.push([x, z, s * 0.8]);
+}
+const fallMat = new T.MeshBasicMaterial({ map: fallTex, side: T.DoubleSide, transparent: true, opacity: 0.92, visible: false });
+[0.9, 2.4, 4.1].forEach(a => {
+  const g = new T.PlaneGeometry(1, 1, 1, 40), p = g.attributes.position, c = Math.cos(a), sn = Math.sin(a);
+  for (let i = 0; i < p.count; i++) { const r = 100 + (i >> 1) * 4, w = (i % 2 ? 1 : -1) * (2 + (i >> 1) * 0.12), x = c * r - sn * w, z = sn * r + c * w; p.setXYZ(i, x, height(x, z) + 1, z); }
+  scene.add(new T.Mesh(g, fallMat));
+  for (let r = 100; r < 265; r += 3) [-1, 1].forEach(side => { const w = side * (5 + Math.random() * 4); rock(c * r - sn * w, sn * r + c * w, 0.5 + Math.random() * 2); });
+  const x = c * 265, z = sn * 265, y = height(x, z);
+  
+  for (let i = 0; i < 0; i++) mesh(new T.IcosahedronGeometry(0.5 + Math.random(), 1), 0xffffff, x + Math.random() * 8 - 4, y + 1, z + Math.random() * 8 - 4).scale.y = 0.4;
+  for (let i = 0; i < 24; i++) rock(x + Math.cos(i / 24 * 6.28) * 12, z + Math.sin(i / 24 * 6.28) * 12, 0.8 + Math.random() * 2);
+});
+for (let i = 0; i < 700; i++) { const a = Math.random() * 6.283, r = Math.random() < 0.5 ? 431 : 450; rock(Math.cos(a) * r, Math.sin(a) * r, 0.4 + Math.random() * 1.2); }
+for (let i = 0; i < 1400; i++) { const a = Math.random() * 6.283, r = 40 + Math.random() * 370; rock(Math.cos(a) * r, Math.sin(a) * r, 0.3 + Math.random() ** 3 * 3.5); }
+
+// Forest (instanced)
+const MAXT = 14000, trunks = instanced(cyl(0.25, 0.4, 3, 5), 0x5b3d22, MAXT), crowns = instanced(new T.IcosahedronGeometry(2.4, 0), 0xffffff, MAXT);
+for (let i = 0; i < MAXT;) {
+  const a = Math.random() * 6.283, r = 40 + Math.random() * 600, x = Math.cos(a) * r, z = Math.sin(a) * r;
+  if (onPath(x, z) || (r > 425 && r < 455) || (Math.abs(x) < 9 && z < 0 && r < 240)) continue;
+  const s = 0.6 + Math.random(), y = height(x, z);
+  place(trunks, i, x, y + 1.5 * s, z, 0, s); place(crowns, i, x, y + 4 * s, z, a, s);
+  crowns.setColorAt(i, new T.Color([0x2f9e3f, 0x4cbb3c, 0x1f7a45, 0x8cc63f, 0x2f9e3f, 0x4cbb3c, 0xe0483a, 0xf2b134][Math.floor(Math.random() * (i % 5 ? 6 : 8))]));
+  solids.push([x, z, 0.5 * s, i]); i++;
+}
+
+// Summit: terrace, shrine over the sacred footprint, bell, lamps
+const top0 = height(0, 0);
+mesh(cyl(24, 25, 1, 32), 0xcfc8b8, 0, top0 - 0.3);
+for (let i = 0; i < 4; i++) mesh(cyl(0.3, 0.3, 4), 0xf1ead8, i % 2 ? 4 : -4, top0 + 2, i < 2 ? 4 : -4);
+mesh(cyl(0.3, 7.5, 3, 4), 0xa14a2a, 0, top0 + 5.5).rotation.y = Math.PI / 4;
+mesh(new T.SphereGeometry(0.6, 10, 8), 0xf2b84b, 0, top0 + 7.4);
+mesh(box(3.6, 1, 4.6), 0xe8e0cc, 0, top0 + 0.7); mesh(box(2.4, 0.35, 3.2), 0xd4a62a, 0, top0 + 1.35);
+solids.push([0, 0, 2.8]);
+// Saman devalaya, monks' residence, parapet wall and Buddhist flags
+[[3, -14, 0x2f6fb0], [-10, 12, 0xe07b24]].forEach(([x, z, trim]) => {
+  const g = new T.Group(); g.position.set(x, top0, z); g.rotation.y = Math.atan2(-x, -z); scene.add(g);
+  mesh(box(8, 0.5, 6), 0xbdb3a0, 0, 0.3, 0, g); mesh(box(6.6, 3, 4.6), 0xfbf6e6, 0, 2, 0, g); mesh(box(6.8, 0.35, 4.8), trim, 0, 3.4, 0, g);
+  [[6, 1.7, 4.3], [3.8, 1.4, 6]].forEach(([r, hh, y]) => { const roof = mesh(cyl(r * 0.3, r, hh, 4), 0xb5472b, 0, y, 0, g); roof.rotation.y = Math.PI / 4; roof.scale.z = 0.75; });
+  mesh(new T.ConeGeometry(0.4, 1.4, 8), 0xf2b84b, 0, 7.4, 0, g);
+  mesh(box(1.6, 2.3, 0.2), 0x7b3f1d, 0, 1.65, 2.35, g); mesh(box(2.1, 0.3, 0.3), 0xf2b84b, 0, 2.95, 2.4, g);
+  solids.push([x, z, 3.6]);
+});
+for (let i = 0; i < 48; i++) {
+  const a = i / 48 * 6.283;
+  if ([0.855, 4.0].some(e => Math.abs(Math.atan2(Math.sin(a - e), Math.cos(a - e))) < 0.3)) continue;
+  const x = Math.cos(a) * 23, z = Math.sin(a) * 23;
+  mesh(box(0.6, 1.2, 3.1), 0xfbf6e6, x, top0 + 0.8, z).rotation.y = -a;
+  if (i % 3 === 0) { mesh(cyl(0.07, 0.07, 3.5), 0x6b4a2a, x, top0 + 3, z); [0x1e50c8, 0xffd21f, 0xd82020, 0xffffff, 0xff8a1f].forEach((c, n) => mesh(box(0.22, 0.8, 0.05), c, x + (n - 2) * 0.23, top0 + 4.4, z)); }
+}
+const bellPos = V(13, top0, -8);
+[-1.5, 1.5].forEach(o => mesh(cyl(0.2, 0.2, 4), 0x5a3218, 13 + o, top0 + 2, -8));
+mesh(box(3.6, 0.3, 0.3), 0x5a3218, 13, top0 + 4, -8);
+const bell = mesh(cyl(0.3, 0.9, 1.4, 12), 0xb8862b, 13, top0 + 3, -8);
+const lamp = new T.PointLight(0xffb347, 1, 60); lamp.position.set(0, top0 + 4, 5); scene.add(lamp);
+spiral.forEach(P => { for (let i = 60; i < P.length; i += 120) { const q = P[i], x = q.x * (1 - 3.4 / q.r), z = q.z * (1 - 3.4 / q.r), y = height(x, z); mesh(cyl(0.08, 0.08, 3), 0x333333, x, y + 1.5, z); mesh(new T.SphereGeometry(0.3, 6, 5), 0, x, y + 3, z).material = new T.MeshBasicMaterial({ color: 0xffd98a }); } });
+
+// Dense undergrowth beside the stairs
+const bushes = instanced(new T.IcosahedronGeometry(0.9, 0), 0xffffff, 9000), tint = new T.Color();
+let nb = 0;
+for (let tries = 0; tries < 30000 && nb < 9000; tries++) {
+  const P = spiral[tries % 2], q = P[Math.floor(Math.random() * P.length)], o = (Math.random() < 0.5 ? -1 : 1) * (4.8 + Math.random() * Math.random() * 22), x = q.x * (1 + o / q.r), z = q.z * (1 + o / q.r), s = 0.6 + Math.random() * 1.3;
+  if (q.r < 45 || pathDist(x, z) < 4.5) continue;
+  place(bushes, nb, x, height(x, z) + 0.4 * s, z, Math.random() * 6, s);
+  bushes.setColorAt(nb++, tint.set([0x2e8b32, 0x46a83a, 0x6dbf3f, 0x1d6b3a, 0x9ccc45][Math.floor(Math.random() * 5)]));
+}
+bushes.count = phone ? Math.min(nb, 2500) : nb;
+
+// Flags and flowers for colour
+[0x1e6fe0, 0xffd21f, 0xe02f2f, 0xffffff, 0xff8a1f].forEach((c, n) => {
+  const flags = instanced(box(0.55, 0.45, 0.05), c, 400), flowers = instanced(new T.IcosahedronGeometry(0.35, 0), [0xff4fa3, 0xffe033, 0xb56bff, 0xffffff, 0xff6a2b][n], 500);
+  let i = 0, j = 0;
+  spiral.forEach(P => {
+    for (let k = 40; k < P.length && i < 400; k += 24) { const q = P[k], o = n - 2, x = q.x * (1 + o / q.r), z = q.z * (1 + o / q.r); place(flags, i++, x, height(x, z) + 4 - Math.abs(o) * -0.15, z, q.ry); }
+    for (let k = n * 3; k < P.length && j < 500; k += 19) { const q = P[k], o = (j % 2 ? 1 : -1) * (3.8 + n * 0.5), x = q.x * (1 + o / q.r), z = q.z * (1 + o / q.r); place(flowers, j++, x, height(x, z) + 0.3, z); }
+  });
+  flags.count = i; flowers.count = j;
+});
+
+// People and car
+function person(shirt) {
+  const g = new T.Group(); scene.add(g);
+  const cap = (r, l) => new T.CapsuleGeometry(r, l, 4, 10);
+  mesh(cap(0.23, 0.38), shirt, 0, 1.18, 0, g).scale.z = 0.7;
+  mesh(cyl(0.085, 0.1, 0.16), 0x9c6b45, 0, 1.62, 0, g);
+  [-0.075, 0.075].forEach(x => mesh(new T.SphereGeometry(0.028, 6, 5), 0x140c08, x, 1.78, 0.205, g));
+  mesh(new T.ConeGeometry(0.035, 0.09, 6), 0x8a5a38, 0, 1.72, 0.22, g).rotation.x = 1.57;
+  mesh(box(0.09, 0.022, 0.02), 0x7a3f35, 0, 1.65, 0.19, g);
+  mesh(new T.SphereGeometry(0.22, 16, 12), 0x9c6b45, 0, 1.75, 0, g);
+  mesh(new T.SphereGeometry(0.23, 10, 6, 0, 6.3, 0, 1.5), 0x17100c, 0, 1.79, -0.02, g);
+  g.legs = [-0.15, 0.15].map(x => { const p = new T.Group(); p.position.set(x, 0.85, 0); g.add(p); mesh(cap(0.11, 0.24), 0x2b3a55, 0, -0.21, 0, p); const k = new T.Group(); k.position.y = -0.43; p.add(k); mesh(cap(0.085, 0.24), 0x2b3a55, 0, -0.2, 0, k); mesh(box(0.15, 0.09, 0.3), 0x3a271a, 0, -0.39, 0.07, k); p.knee = k; return p; });
+  g.arms = [-0.29, 0.29].map(x => { const p = new T.Group(); p.position.set(x, 1.45, 0); g.add(p); mesh(cap(0.085, 0.18), shirt, 0, -0.14, 0, p); mesh(cap(0.06, 0.28), 0x9c6b45, 0, -0.45, 0, p); mesh(box(0.1, 0.11, 0.05), 0x9c6b45, 0, -0.66, 0, p); [-0.036, -0.012, 0.012, 0.036].forEach(fx => mesh(cap(0.011, 0.06), 0x9c6b45, fx, -0.755, 0, p)); mesh(cap(0.013, 0.05), 0x9c6b45, x < 0 ? 0.065 : -0.065, -0.68, 0.01, p).rotation.z = x < 0 ? 0.6 : -0.6; return p; });
+  return g;
+}
+function swing(g, t, amt) { const a = Math.sin(t) * amt; g.legs[0].rotation.x = a; g.legs[1].rotation.x = -a; g.legs[0].knee.rotation.x = Math.max(0, Math.cos(t)) * amt * 1.6; g.legs[1].knee.rotation.x = Math.max(0, -Math.cos(t)) * amt * 1.6; g.arms[0].rotation.x = -a; g.arms[1].rotation.x = a; }
+// Market stalls with sellers and goods
+const stalls = [];
+function stall(x, z, fx, fz, n) {
+  const g = new T.Group(); g.position.set(x, height(x, z), z); g.rotation.y = Math.atan2(fx - x, fz - z); scene.add(g);
+  mesh(box(4, 1, 1.2), 0x8a5a2b, 0, 0.5, 0.8, g);
+  [-2, 2].forEach(px => mesh(cyl(0.08, 0.08, 3), 0x5a3218, px, 1.5, 1.2, g));
+  for (let i = 0; i < 8; i++) mesh(box(0.55, 0.12, 2.6), i % 2 ? 0xffffff : [0xd8342a, 0x1f78d1, 0x1e9e55][n % 3], -1.93 + i * 0.55, 3, 0.4, g).rotation.x = 0.18;
+  for (let i = 0; i < 24; i++) mesh(i % 3 ? new T.SphereGeometry(0.14, 8, 6) : cyl(0.11, 0.11, 0.35), [0xffb300, 0xe53935, 0x7cb342, 0x8e24aa, 0xfdd835][i % 5], -1.75 + (i % 12) * 0.32, 1.15 + (i % 3 ? 0 : 0.1), 0.6 + Math.floor(i / 12) * 0.4, g);
+  const seller = person([0x1f78d1, 0xd8342a, 0x1e9e55][n % 3]); g.add(seller); seller.position.z = -0.3;
+  stalls.push([x, z, g]); solids.push([x, z, 1.8]);
+}
+spiral.forEach(P => [40, 750, 1600, 2600, 3600].forEach((i, n) => { const q = P[i], k = 1 + 6.5 / q.r; stall(q.x * k, q.z * k, q.x, q.z, n); }));
+dirs.forEach(d => [338, 351, 365].forEach((r, n) => { const x = d.x * r - d.z * 7.5, z = d.z * r + d.x * 7.5; stall(x, z, d.x * r, d.z * r, n); }));
+
+// Night torches
+const torchPos = [], flameGeo = new T.ConeGeometry(0.22, 0.7, 6);
+spiral.forEach(P => { for (let i = 10; i < P.length; i += 22) { const q = P[i], k = 1 + (i % 44 < 22 ? 3.3 : -3.3) / q.r, x = q.x * k, z = q.z * k; torchPos.push(x, height(x, z) + 2.6, z); } });
+const torches = instanced(cyl(0.07, 0.09, 2.3, 5), 0x5a3a1c, torchPos.length / 3), flames = new T.InstancedMesh(flameGeo, new T.MeshBasicMaterial({ color: 0xffa424 }), torchPos.length / 3); scene.add(flames);
+for (let i = 0; i < torchPos.length / 3; i++) { const [x, y, z] = torchPos.slice(i * 3, i * 3 + 3); place(torches, i, x, y - 1.45, z); place(flames, i, x, y, z); }
+const gc = document.createElement('canvas'); gc.width = gc.height = 64; const g2 = gc.getContext('2d'), gr = g2.createRadialGradient(32, 32, 0, 32, 32, 32);
+gr.addColorStop(0, 'rgba(255,220,130,1)'); gr.addColorStop(1, 'rgba(255,120,0,0)'); g2.fillStyle = gr; g2.fillRect(0, 0, 64, 64);
+const glowGeo = new T.BufferGeometry(); glowGeo.setAttribute('position', new T.Float32BufferAttribute(torchPos, 3));
+const glow = new T.Points(glowGeo, new T.PointsMaterial({ map: new T.CanvasTexture(gc), size: 5, transparent: true, depthWrite: false, blending: T.AdditiveBlending })); scene.add(glow);
+const handLight = new T.PointLight(0xffa040, 0, 28); if (!phone) scene.add(handLight);
+
+const hero = person(0xf4f4f4);
+const lines = ['කරුණාවයි! (Karunawai!)', 'First climb? We say “kodukaraya”.', 'Rest a little, then climb slowly.', 'Sunrise from the top is worth every step.', 'Have some plain tea and jaggery.'];
+const npcs = Array.from({ length: 90 }, (_, i) => ({ g: person([0xffffff, 0xf0e6d0, 0xc0552f, 0x3d7a8c][i % 4]), route: i % 2, s: Math.random() * 300, off: Math.random() * 3 - 1.5, v: i % 6 ? (i % 3 ? 1 : -1) * (0.8 + Math.random()) : 0 }));
+const car = new T.Group(); scene.add(car);
+// Rounded body made from a side profile
+function profile(pts, width, material) {
+  const s = new T.Shape(); pts.forEach(([z, y], i) => i ? s.lineTo(z, y) : s.moveTo(z, y));
+  const geo = new T.ExtrudeGeometry(s, { depth: width, bevelEnabled: true, bevelSize: 0.14, bevelThickness: 0.14, bevelSegments: 4 }).translate(0, 0, -width / 2).rotateY(-Math.PI / 2);
+  const m = new T.Mesh(geo, material); m.castShadow = true; car.add(m); return m;
+}
+const paint = new T.MeshPhongMaterial({ color: 0xd01f1f, shininess: 120, specular: 0xffffff }), glass = new T.MeshPhongMaterial({ color: 0x1b3444, shininess: 200, specular: 0xbfe6ff });
+profile([[-2.2, 0.6], [2.2, 0.6], [2.3, 1], [2, 1.2], [0.9, 1.35], [-2.1, 1.35], [-2.3, 1]], 1.9, paint);
+profile([[-1.7, 1.45], [0.8, 1.45], [0.2, 2.1], [-1.3, 2.1]], 1.7, glass);
+profile([[-1.35, 2.16], [0.2, 2.16], [0, 2.26], [-1.2, 2.26]], 1.7, paint);
+[-0.5, -1.4].forEach(z => mesh(box(2.02, 0.7, 0.09), 0x8a1212, 0, 1.78, z, car));
+[[-1.05, 1.45], [1.05, 1.45], [-1.05, -1.45], [1.05, -1.45]].forEach(([x, z]) => {
+  mesh(cyl(0.52, 0.52, 0.38, 24), 0x151515, x, 0.55, z, car).rotation.z = Math.PI / 2;
+  mesh(cyl(0.3, 0.3, 0.42, 16), 0xd5d9de, x, 0.55, z, car).rotation.z = Math.PI / 2;
+  [0, 1.05, 2.1].forEach(a => mesh(box(0.45, 0.08, 0.5), 0x70757c, x, 0.55, z, car).rotation.x = a);
+});
+[-0.65, 0.65].forEach(x => { mesh(box(0.45, 0.2, 0.12), 0xfff3b0, x, 1.02, 2.38, car); mesh(box(0.45, 0.18, 0.12), 0xff2a1a, x, 1.05, -2.4, car); });
+mesh(box(1, 0.25, 0.1), 0x222222, 0, 0.85, 2.41, car); mesh(box(0.8, 0.24, 0.06), 0xffffff, 0, 0.82, -2.44, car);
+[-1.15, 1.15].forEach(x => mesh(box(0.25, 0.18, 0.2), 0x8a1212, x, 1.5, 0.75, car));
+const marker = mesh(new T.ConeGeometry(1.2, 3, 4), 0xffd23f); marker.rotation.x = Math.PI; marker.castShadow = false;
+
+// Rain and clouds
+const rp = new Float32Array(4500); for (let i = 0; i < 4500; i++) rp[i] = (Math.random() - 0.5) * 60;
+const rg = new T.BufferGeometry(); rg.setAttribute('position', new T.BufferAttribute(rp, 3));
+const rain = new T.Points(rg, new T.PointsMaterial({ color: 0xbfd8ee, size: 0.15 })); scene.add(rain);
+const clouds = Array.from({ length: 30 }, () => { const c = mesh(new T.IcosahedronGeometry(20, 1), 0xeef2f6, Math.random() * 1200 - 600, 190 + Math.random() * 50, Math.random() * 1200 - 600); c.scale.y = 0.25; c.castShadow = false; return c; });
+
+// Mist belt that circles the middle of the mountain without passing through it
+const mc = document.createElement('canvas'); mc.width = mc.height = 128; const m2 = mc.getContext('2d');
+for (let i = 0; i < 40; i++) { const x = 34 + Math.random() * 60, y = 46 + Math.random() * 36, r = 16 + Math.random() * 18, g = m2.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, 'rgba(255,255,255,0.45)'); g.addColorStop(1, 'rgba(255,255,255,0)'); m2.fillStyle = g; m2.fillRect(0, 0, 128, 128); }
+const mistTex = new T.CanvasTexture(mc);
+const mist = Array.from({ length: phone ? 55 : 130 }, (_, i) => {
+  const s = new T.Sprite(new T.SpriteMaterial({ map: mistTex, transparent: true, depthWrite: false })), y = 100 + Math.random() * 160;
+  s.userData = { a: i / 130 * 6.283 * 3, y, r: 420 * (1 - Math.pow(y / 440, 0.625)) + 25 + Math.random() * 30 };
+  s.scale.set(120 + Math.random() * 60, 70 + Math.random() * 25, 1); scene.add(s); return s;
+});
+
+// State, saving, sound
+const drone = new T.Group(); scene.add(drone); drone.visible = false;
+mesh(box(0.7, 0.25, 0.7), 0x222222, 0, 0, 0, drone); const rotors = [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([x, z]) => mesh(box(0.8, 0.04, 0.1), 0xf2b84b, x * 0.6, 0.2, z * 0.6, drone));
+let flying = false;
+{ const body = mesh(new T.SphereGeometry(0.45, 20, 14), 0xf4f6f8, 0, 0.05, 0, drone); body.scale.set(1, 0.5, 1.3);
+  [0.785, -0.785].forEach(a => mesh(box(1.8, 0.07, 0.1), 0x333a44, 0, 0.08, 0, drone).rotation.y = a);
+  const disc = new T.MeshBasicMaterial({ color: 0x9fd8ff, transparent: true, opacity: 0.3, side: T.DoubleSide });
+  [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([x, z]) => { mesh(cyl(0.11, 0.13, 0.22, 12), 0x222831, x * 0.6, 0.1, z * 0.6, drone); mesh(cyl(0.45, 0.45, 0.01, 24), 0, x * 0.6, 0.23, z * 0.6, drone).material = disc; mesh(new T.SphereGeometry(0.07, 8, 6), 0, x * 0.6, -0.04, z * 0.6, drone).material = new T.MeshBasicMaterial({ color: z < 0 ? 0x22ff66 : 0xff3030 }); });
+  mesh(new T.SphereGeometry(0.17, 14, 10), 0x15191f, 0, -0.25, -0.4, drone); mesh(cyl(0.08, 0.08, 0.1, 12), 0x2a6f9e, 0, -0.25, -0.55, drone).rotation.x = 1.57; }
+const load_key = 'sripada5';
+let S, playing = false, started = false, yaw = 0, pitch = 0.3, vy = 0, air = 0, speed = 0, msg = '', msgT = 0, audio, gain;
+const keys = {};
+const tasks = [['Drive to the village and park (E)', 330], ['Speak with a pilgrim (E)', 300], ['Climb to the summit', 22], ['Pay respects at the footprint shrine (E)', 0], ['Ring the bell (E)', 0], ['Pilgrimage complete. Explore freely.', 0]];
+const say = t => { msg = t; msgT = 4; };
+function newGame(route) {
+  const d = dirs[route];
+  S = { route, x: d.x * 510, z: d.z * 510, cx: d.x * 510, cz: d.z * 510, h: Math.atan2(-d.x, -d.z), driving: true, step: 0, time: 8, view: 3 };
+  yaw = S.h + Math.PI; start(); say('Starting from ' + names[route] + '. Drive with W A S D.');
+}
+function start() { flying = drone.visible = false; started = playing = true; vy = air = speed = 0; show(null); }
+function load() { try { const d = JSON.parse(localStorage.getItem(load_key)); if (!d) return false; S = d; yaw = S.h + Math.PI; start(); return true; } catch (e) { return false; } }
+function save() { try { localStorage.setItem(load_key, JSON.stringify(S)); notify('Game saved.'); } catch (e) { notify('This browser blocked saving.'); } }
+function wind() {
+  if (!audio) {
+    audio = new AudioContext(); const b = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate), d = b.getChannelData(0);
+    let last = 0; for (let i = 0; i < d.length; i++) d[i] = last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02;
+    const src = audio.createBufferSource(); src.buffer = b; src.loop = true; gain = audio.createGain(); src.connect(gain).connect(audio.destination); src.start();
+  }
+  audio.resume();
+}
+function ring() { const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = 520; g.gain.setValueAtTime(0.3, audio.currentTime); g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 3); o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + 3); }
+
+// Menus
+let current = 'main', back = 'main';
+function show(id) { current = id; document.querySelectorAll('.screen').forEach(e => e.style.display = e.id === id ? 'flex' : 'none'); $('hud').hidden = !!id; }
+document.querySelectorAll('button').forEach(b => b.onclick = () => {
+  const a = b.dataset.a; wind();
+  if (a === 'new') newGame(0);
+  else if (a === 'r0' || a === 'r1') newGame(+a[1]);
+  else if (a === 'continue') { if (!load()) notify('No saved game yet. Choose New Game.'); }
+  else if (a === 'save') save();
+  else if (a === 'resume') { playing = true; show(null); }
+  else if (a === 'settings') { back = current; show('settings'); }
+  else if (a === 'back') { quality(); show(back); }
+  else { if (a === 'main') playing = false; show(a); }
+});
+function quality() {
+  const [ratio, trees, , shadows, far] = PRESETS[$('quality').value];
+  renderer.setPixelRatio(Math.min(ratio, devicePixelRatio)); trunks.count = crowns.count = trees;
+  renderer.shadowMap.enabled = shadows; sun.castShadow = shadows; camera.far = far + 800; resize();
+  Object.values(mats).forEach(m => m.needsUpdate = true);
+}
+
+// Input
+const near = (x, z, r) => Math.hypot(S.x - x, S.z - z) < r;
+let target = null;
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') e.preventDefault();
+  if (e.code === 'Escape' && started) { if (playing) { playing = false; show('pause'); } else if (current === 'pause') { playing = true; show(null); } }
+  if (!playing || e.repeat) return;
+  if (e.code === 'KeyV') S.view = S.view === 3 ? 1 : 3;
+  if (e.code === 'KeyG') { flying = !flying; drone.visible = flying; if (flying) { drone.position.set(S.x, height(S.x, S.z) + 8, S.z); speed = 0; say('Drone: move to fly, Space up, C down, G to return.'); } }
+  if (e.code === 'KeyT') S.time = (S.time + 3) % 24;
+  if (e.code === 'KeyE' && target) target();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('mousemove', e => { if (playing && e.buttons) { yaw -= e.movementX * 0.005; pitch = Math.max(-0.6, Math.min(1.1, pitch + e.movementY * 0.004)); } });
+
+function blocked(x, z) {
+  const r = Math.hypot(x, z);
+  
+  if (r > 660) return true;
+  return solids.some(s => (s[3] === undefined || s[3] < trunks.count) && Math.hypot(x - s[0], z - s[1]) < s[2] + (S.driving ? 1.3 : 0.3));
+}
+function move(dx, dz) { if (!blocked(S.x + dx, S.z)) S.x += dx; else speed = 0; if (!blocked(S.x, S.z + dz)) S.z += dz; else speed = 0; }
+
+function interaction() {
+  target = null;
+  if (flying) return '';
+  if (S.driving) {
+    if (Math.abs(speed) < 3) { target = () => { S.driving = false; if (S.step === 0 && Math.hypot(S.x, S.z) < 400) S.step = 1; S.x += Math.cos(S.h) * 2.5; S.z -= Math.sin(S.h) * 2.5; }; return 'E: leave the car'; }
+    return '';
+  }
+  const n = npcs.find(n => n.g.visible && near(n.g.position.x, n.g.position.z, 3));
+  if (near(0, 0, 6)) { target = () => { if (S.step === 3) S.step = 4; say('You bow your head in quiet reverence. සාධු! සාධු!'); }; return 'E: pay respects'; }
+  if (near(bellPos.x, bellPos.z, 4)) { target = () => { ring(); if (S.step === 4) S.step = 5; say('The bell rings across the clouds.'); }; return 'E: ring the bell'; }
+  if (near(S.cx, S.cz, 4)) { target = () => { S.driving = true; S.x = S.cx; S.z = S.cz; speed = 0; }; return 'E: drive'; }
+  const shop = stalls.find(s => near(s[0], s[1], 5));
+  if (shop) { target = () => { const items = [['plain tea', 50], ['jaggery', 80], ['roti', 100], ['a warm cap', 350]]; S.buys = S.buys || 0; const [name, cost] = items[S.buys % 4]; S.money = S.money ?? 1000; if (S.money < cost) return say('Not enough money.'); S.money -= cost; S.buys++; if (S.step === 1) S.step = 2; say('You bought ' + name + ' for Rs. ' + cost + '.'); }; return 'E: buy from the stall'; }
+  if (n) { target = () => { say(lines[Math.floor(Math.random() * lines.length)]); if (S.step === 1) S.step = 2; }; return 'E: talk'; }
+  return '';
+}
+
+const map = $('map').getContext('2d');
+function drawMap(mx, mz) {
+  const P = (x, z) => [90 + x * 0.16, 90 + z * 0.16], dot = (x, z, c, r) => { map.fillStyle = c; map.beginPath(); map.arc(...P(x, z), r, 0, 7); map.fill(); };
+  map.clearRect(0, 0, 180, 180); map.lineWidth = 2; map.strokeStyle = '#4aa8c8'; map.beginPath(); map.arc(90, 90, 70, 0, 7); map.stroke();
+  
+  map.lineWidth = 1; map.strokeStyle = '#999'; spiral.forEach(P => { map.beginPath(); for (let i = 0; i < P.length; i += 15) map.lineTo(90 + P[i].x * 0.16, 90 + P[i].z * 0.16); map.stroke(); }); map.strokeStyle = '#ddd'; dirs.forEach(d => { map.beginPath(); map.moveTo(...P(d.x * 330, d.z * 330)); map.lineTo(...P(d.x * 540, d.z * 540)); map.stroke(); });
+  dot(0, 0, '#f2b84b', 6); dot(S.cx, S.cz, '#e0473a', 3); dot(mx, mz, '#ffee33', 4); dot(S.x, S.z, '#fff', 4);
+}
+
+const clock = new T.Clock(), sky = new T.Color();
+let t = 0, autoW = 'Clear', wT = 40, menuA = 0;
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (current === 'pause' || (current === 'settings' && back === 'pause')) return renderer.render(scene, camera);
+  t += dt;
+  const time = playing ? (S.time = (S.time + dt / 120) % 24) : 9;
+  if ((wT -= dt) < 0) { wT = 60; autoW = ['Clear', 'Mist', 'Rain'][Math.floor(Math.random() * 3)]; }
+  const w = $('weather').value === 'Auto' ? autoW : $('weather').value;
+  const a = (time / 24) * 6.283 - 1.5708, elev = Math.sin(a), day = Math.max(0, Math.min(1, elev * 2 + 0.2)), dusk = Math.max(0, 1 - Math.abs(elev) * 3.5);
+  sky.set(0x07101f).lerp(new T.Color(w === 'Clear' ? 0x55b4ff : 0x8d9aa5), day).lerp(new T.Color(0xf0935a), dusk * 0.6);
+  scene.background.copy(sky); scene.fog.color.copy(sky);
+  scene.fog.far = PRESETS[$('quality').value][4] * (w === 'Mist' ? 0.3 : w === 'Rain' ? 0.6 : 1);
+  sun.intensity = day * (w === 'Clear' ? 1.1 : 0.6); hemi.intensity = 0.55 + day * 0.4; lamp.intensity = 2 - day * 1.6;
+  fallTex.offset.y += dt * 1.5; stalls.forEach(s => s[2].visible = Math.hypot(camera.position.x - s[0], camera.position.z - s[1]) < (phone ? 60 : 150)); glow.material.opacity = 1 - day * 0.95; glow.material.size = 5 + Math.sin(t * 11) * 0.5; flames.visible = day < 0.7; handLight.intensity = (1 - day) * 1.6; handLight.position.set(hero.position.x, hero.position.y + 2.5, hero.position.z); riverTex.offset.x += dt * 0.6; bell.rotation.z = Math.sin(t * 2) * 0.05;
+  clouds.forEach(c => { const p = c.position, a = Math.atan2(p.z, p.x) + dt * 0.008, r = Math.max(340, Math.hypot(p.x, p.z)); p.x = Math.cos(a) * r; p.z = Math.sin(a) * r; });
+  mist.forEach(s => { const u = s.userData; u.a += dt * 0.015; s.position.set(Math.cos(u.a) * u.r, u.y, Math.sin(u.a) * u.r); s.material.opacity = 0.95 * Math.max(0, Math.min(1, (s.position.distanceTo(camera.position) - 50) / 160)); s.material.color.setScalar(0.3 + 0.7 * day); });
+  const inCloud = Math.max(0, 1 - Math.abs(camera.position.y - 180) / 100); scene.fog.near = 80 - 65 * inCloud; scene.fog.far += (230 - scene.fog.far) * (playing ? inCloud : 0);
+  if (gain) gain.gain.value = $('sound').value === 'On' ? (w === 'Rain' ? 0.6 : 0.2) : 0;
+
+  const count = PRESETS[$('quality').value][2];
+  npcs.forEach((n, i) => {
+    n.g.visible = i < count; if (!n.g.visible) return;
+    const P = spiral[n.route], me = S ? idxAt(n.route, Math.hypot(S.x, S.z)) : 0;
+    n.s += n.v * dt;
+    if (Math.abs(n.s - me) > 160 || n.s < 0 || n.s > P.length - 1) n.s = Math.max(0, Math.min(P.length - 1, me + Math.random() * 240 - 120));
+    const q = P[Math.floor(n.s)], next = P[Math.min(P.length - 1, Math.floor(n.s) + 2)], o = n.v ? n.off : 3 * Math.sign(n.off), x = q.x * (1 + o / q.r), z = q.z * (1 + o / q.r);
+    n.g.position.set(x, height(x, z) + (n.v ? 0.25 : -0.3), z);
+    n.g.rotation.y = n.v ? Math.atan2((next.x - q.x) * n.v, (next.z - q.z) * n.v) : Math.atan2(q.x - x, q.z - z);
+    swing(n.g, t * 6 + i, n.v ? 0.5 : 0);
+    n.g.visible = n.g.position.distanceTo(camera.position) < (phone ? 55 : 160);
+    if (!n.v) n.g.legs.forEach(l => { l.rotation.x = -1.4; l.knee.rotation.x = 1.4; });
+  });
+
+  if (!playing && current !== 'pause' && !(current === 'settings' && back === 'pause')) {
+    menuA += dt * 0.04; camera.position.set(Math.sin(menuA) * 600, 480, Math.cos(menuA) * 600); camera.lookAt(0, 190, 0);
+    marker.visible = false; return renderer.render(scene, camera);
+  }
+  const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0), side = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  if (flying) {
+    const v = (keys.ShiftLeft ? 60 : 25) * dt, p = drone.position;
+    p.x += (-Math.sin(yaw) * f + Math.cos(yaw) * side) * v; p.z += (-Math.cos(yaw) * f - Math.sin(yaw) * side) * v;
+    p.y += ((keys.Space ? 1 : 0) - (keys.KeyC ? 1 : 0)) * v;
+    p.y = Math.min(800, Math.max(p.y, height(p.x, p.z) + 2)); drone.rotation.y = yaw; rotors.forEach(r => r.rotation.y += dt * 40);
+    swing(hero, 0, 0);
+  } else if (S.driving) {
+    speed += (f * 18 - speed) * dt * (keys.Space ? 4 : 0.8); if (keys.Space) speed *= 1 - dt * 3;
+    if (Math.hypot(S.x, S.z) < 325 && speed * (S.x * Math.sin(S.h) + S.z * Math.cos(S.h)) < 0) { speed = 0; say('The road ends here. Press E and walk.'); }
+    S.h -= side * dt * 1.6 * Math.max(-1, Math.min(1, speed / 8));
+    move(Math.sin(S.h) * speed * dt, Math.cos(S.h) * speed * dt);
+    S.cx = S.x; S.cz = S.z; yaw += Math.atan2(Math.sin(S.h + Math.PI - yaw), Math.cos(S.h + Math.PI - yaw)) * dt * 3;
+  } else {
+    const rr = Math.hypot(S.x, S.z), pace = rr < 329 && rr > 26 ? 1.3 : 4.5;
+    const len = Math.hypot(f, side), v = pace * (keys.ShiftLeft ? 2 : 1) * dt / (len || 1);
+    const dx = (-Math.sin(yaw) * f + Math.cos(yaw) * side) * v, dz = (-Math.cos(yaw) * f - Math.sin(yaw) * side) * v;
+    const u = hero.userData, k = Math.min(1, dt * (air ? 2 : 9));
+    u.vx = (u.vx || 0) + (dx / dt - (u.vx || 0)) * k; u.vz = (u.vz || 0) + (dz / dt - (u.vz || 0)) * k;
+    if (Math.hypot(u.vx, u.vz) > 0.05) move(u.vx * dt, u.vz * dt);
+    if (len) hero.rotation.y += Math.atan2(Math.sin(Math.atan2(dx, dz) - hero.rotation.y), Math.cos(Math.atan2(dx, dz) - hero.rotation.y)) * Math.min(1, dt * 12);
+    if (keys.Space && air === 0) vy = 6;
+    vy -= 18 * dt; air = Math.max(0, air + vy * dt); if (!air) vy = 0;
+    swing(hero, t * (keys.ShiftLeft ? 12 : 8), len ? 0.7 : 0);
+  }
+  if (S.step === 2 && near(0, 0, 24)) { S.step = 3; say('You have reached the summit.'); }
+  car.position.set(S.cx, height(S.cx, S.cz), S.cz); car.rotation.y = S.h;
+  const y = height(S.x, S.z) + 0.25 + air;
+  hero.position.set(S.x, y, S.z); hero.visible = !S.driving && S.view === 3;
+  const look = V(-Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)), eye = V(S.x, y + (S.driving ? 2.4 : 1.75), S.z);
+  if (S.view === 1) { camera.position.copy(eye); camera.lookAt(eye.clone().add(look)); }
+  else {
+    camera.position.copy(eye).addScaledVector(look, S.driving ? -11 : -6);
+    camera.position.y = Math.max(camera.position.y, height(camera.position.x, camera.position.z) + 0.6); camera.lookAt(eye);
+  }
+  if (flying) { hero.visible = !S.driving; camera.position.copy(drone.position).addScaledVector(look, -7); camera.position.y += 1; camera.lookAt(drone.position); scene.fog.far *= 2; }
+  car.visible = flying || !(S.driving && S.view === 1);
+  sun.position.set(S.x + Math.cos(a) * 150, y + Math.max(elev, 0.1) * 150, S.z + 60); sun.target.position.set(S.x, y, S.z);
+  rain.visible = w === 'Rain'; rain.position.copy(camera.position);
+  if (rain.visible) { for (let i = 1; i < 4500; i += 3) { rp[i] -= 30 * dt; if (rp[i] < -30) rp[i] += 60; } rg.attributes.position.needsUpdate = true; }
+
+  const d = dirs[S.route], r = tasks[S.step][1];
+  let mx = d.x * r, mz = d.z * r; if (S.step === 1) { mx = spiral[S.route][60].x; mz = spiral[S.route][60].z; } if (S.step === 4) { mx = bellPos.x; mz = bellPos.z; }
+  marker.visible = S.step < 5; marker.position.set(mx, height(mx, mz) + 9 + Math.sin(t * 3), mz); marker.rotation.y = t;
+  msgT -= dt;
+  $('mission').textContent = tasks[S.step][0] + ' · ' + Math.round(S.step === 2 ? spiral[S.route].length - idxAt(S.route, Math.hypot(S.x, S.z)) : Math.hypot(S.x - mx, S.z - mz)) + ' m';
+  const p = interaction(); $('prompt').textContent = msgT > 0 ? msg : p;
+  $('info').textContent = `${String(Math.floor(time)).padStart(2, '0')}:${String(Math.floor(time % 1 * 60)).padStart(2, '0')} · ${w} · Altitude ${Math.round(y / 440 * 2243)} m · Rs. ${S.money ?? 1000} · Esc pause`;
+  drawMap(mx, mz);
+  renderer.render(scene, camera);
+}
+quality(); show('main'); loop();
+</script>
+<style>
+canvas,.pad{touch-action:none}
+.screen{overflow-y:auto;justify-content:safe center}
+.pad{position:fixed;z-index:4;min-width:0;width:54px;height:54px;padding:0;border-radius:50%;user-select:none;-webkit-user-select:none}
+@media (max-height:500px){h1{font-size:34px}h2,.screen p{margin:0}.screen{gap:5px;justify-content:flex-start;padding-top:12px;padding-bottom:12px}.screen button{padding:5px 18px}}
+@media (pointer:coarse){#info{top:54px;bottom:auto!important;font-size:12px}#mission{max-width:50vw!important}#prompt{bottom:190px!important}#map{width:110px;height:110px}}
+</style>
+<script>
+if (matchMedia('(pointer: coarse)').matches) {
+  const send = (type, code) => dispatchEvent(new KeyboardEvent(type, { code }));
+  [['▲','KeyW','left',72,128],['▼','KeyS','left',72,12],['◀','KeyA','left',12,70],['▶','KeyD','left',132,70],['E','KeyE','right',14,76],['⤒','Space','right',78,14],['Run','ShiftLeft','right',78,88],['V','KeyV','right',14,146],['II','Escape','right',142,14],['Drone','KeyG','right',142,78],['▼','KeyC','right',142,142],['🌙','KeyT','right',142,206]].forEach(([label, code, side, x, y]) => {
+    const b = document.createElement('button'); b.className = 'pad'; b.textContent = label;
+    b.style[side] = 'calc(' + x + 'px + env(safe-area-inset-' + side + ', 0px))';
+    b.style.bottom = 'calc(' + y + 'px + env(safe-area-inset-bottom, 0px))';
+    b.onpointerdown = e => { e.preventDefault(); send('keydown', code); };
+    b.onpointerup = b.onpointercancel = () => send('keyup', code);
+    b.oncontextmenu = e => e.preventDefault();
+    $('hud').appendChild(b);
+  });
+  let last = null;
+  renderer.domElement.addEventListener('touchstart', e => { const p = e.targetTouches[0]; last = [p.clientX, p.clientY]; });
+  renderer.domElement.addEventListener('touchmove', e => {
+    const p = e.targetTouches[0]; if (!last) return;
+    yaw -= (p.clientX - last[0]) * 0.008; pitch = Math.max(-0.6, Math.min(1.1, pitch + (p.clientY - last[1]) * 0.006));
+    last = [p.clientX, p.clientY];
+  });
+  $('quality').value = 'Low'; quality();
+}
+</script>
+<style>#joy{position:fixed;left:18px;bottom:18px;width:130px;height:130px;border-radius:50%;background:#0006;border:2px solid #f2b84b;touch-action:none;z-index:4}#knob{position:absolute!important;left:40px;top:40px;width:50px;height:50px;border-radius:50%;background:#f2b84b;pointer-events:none}#map.big{width:80vmin!important;height:80vmin!important;left:50%;top:50%;transform:translate(-50%,-50%)}#stats{top:80px;left:16px}</style>
+<script>
+{
+// Sinhala menus
+const si = { new: 'නව ගමනක්', continue: 'ගමන දිගටම', locations: 'මාර්ගය තෝරන්න', settings: 'සැකසුම්', r0: 'නල්ලතන්නිය (හැටන්)', r1: 'රත්නපුර', main: 'ප්‍රධාන මෙනුව', back: 'ආපසු', resume: 'නැවත අරඹන්න', save: 'Save කරන්න' };
+document.querySelectorAll('.screen button').forEach(b => b.textContent = si[b.dataset.a] || b.textContent);
+document.querySelectorAll('option').forEach(o => { o.value = o.value; o.textContent = { Low: 'අඩු', Medium: 'මධ්‍යම', High: 'ඉහළ', Ultra: 'ඉතා ඉහළ', Auto: 'ස්වයංක්‍රීය', Clear: 'පැහැදිලි', Mist: 'මීදුම', Rain: 'වැස්ස', On: 'ඔන්', Off: 'ඕෆ්' }[o.value] || o.value; });
+document.querySelector('#pause h2').textContent = 'විරාමයක්';
+document.querySelector('#locations h2').textContent = 'මාර්ගය තෝරන්න';
+['වාහනයෙන් ගමට ගොස් බසින්න (E)', 'වන්දනාකරුවෙකු සමඟ කතා කරන්න (E)', 'ශ්‍රී පාද මළුවට නගින්න', 'ශ්‍රී පාද පද්මය වන්දනා කරන්න (E)', 'ඝණ්ටාව නාද කරන්න (E)', 'වන්දනාව සම්පූර්ණයි. නිදහසේ ඇවිදින්න.'].forEach((s, i) => tasks[i][0] = s);
+const words = { 'E: talk': 'E: කතා කරන්න', 'E: drive': 'E: වාහනයට නගින්න', 'E: leave the car': 'E: වාහනයෙන් බසින්න', 'E: ring the bell': 'E: ඝණ්ටාව නාද කරන්න', 'E: pay respects': 'E: වන්දනා කරන්න', 'E: buy from the stall': 'E: කඩෙන් මිලදී ගන්න' };
+
+function label(text, x, y, z) {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 64; const g = c.getContext('2d');
+  g.fillStyle = '#7a2e1d'; g.fillRect(0, 0, 256, 64); g.fillStyle = '#ffe7a8'; g.font = '28px sans-serif'; g.textAlign = 'center'; g.fillText(text, 128, 42);
+  const s = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(c) })); s.scale.set(6, 1.5, 1); s.position.set(x, y, z); scene.add(s);
+}
+const at = (i, o) => { const q = spiral[S ? S.route : 0][i], k = 1 + o / q.r; return [q.x * k, q.z * k]; };
+// Landmarks with ambalama rest houses (checkpoints)
+const places = [];
+spiral.forEach(P => [['සීත ගඟුල', 500], ['ඉඳිකටු පාන', 1700], ['අම්බලම', 2900], ['මහගිරිදඹ', 4000]].forEach(([name, i]) => {
+  const q = P[i], k = 1 - 7 / q.r, x = q.x * k, z = q.z * k, y = height(x, z);
+  mesh(box(6, 0.4, 5), 0x9a948a, x, y + 0.2, z);
+  [[-2.6, -2], [2.6, -2], [-2.6, 2], [2.6, 2]].forEach(([a, b]) => mesh(cyl(0.15, 0.15, 3), 0x6b4a2a, x + a, y + 1.8, z + b));
+  mesh(cyl(0.3, 4.8, 1.6, 4), 0xb5472b, x, y + 4, z).rotation.y = 0.785;
+  label(name, x, y + 6, z); places.push({ name, x, z });
+}));
+// Lost pilgrim and litter
+const lost = person(0xff66aa); const trash = Array.from({ length: 12 }, () => mesh(box(0.35, 0.2, 0.5), 0x35c8ff));
+// Wildlife
+const monkeys = Array.from({ length: 8 }, (_, i) => { const g = new T.Group(); scene.add(g); mesh(new T.SphereGeometry(0.35, 8, 6), 0x8a6a45, 0, 0.4, 0, g); mesh(new T.SphereGeometry(0.22, 8, 6), 0x9c7b52, 0, 0.85, 0.15, g); mesh(cyl(0.04, 0.04, 0.8), 0x8a6a45, 0, 0.5, -0.45, g).rotation.x = -0.8; return g; });
+const flies = Array.from({ length: 16 }, (_, i) => { const m = new T.Mesh(new T.PlaneGeometry(0.35, 0.22), new T.MeshBasicMaterial({ color: [0xffd21f, 0xff6ad5, 0x6ad5ff][i % 3], side: T.DoubleSide })); scene.add(m); return m; });
+const fp = new Float32Array(180).map(() => Math.random() * 30 - 15), fg = new T.BufferGeometry(); fg.setAttribute('position', new T.BufferAttribute(fp, 3));
+const fire = new T.Points(fg, new T.PointsMaterial({ color: 0xd8ff5a, size: 0.18 })); scene.add(fire);
+// Triangular sunrise shadow of the peak, lying on the clouds
+const tri = new T.Mesh(new T.BufferGeometry().setFromPoints([V(-200, 150, -170), V(-200, 150, 170), V(-800, 150, 0)]), new T.MeshBasicMaterial({ color: 0x1b2450, transparent: true, opacity: 0.45, side: T.DoubleSide, depthWrite: false })); scene.add(tri);
+
+// Sounds and original music
+function tone(f, len, vol, to) { const o = audio.createOscillator(), g = audio.createGain(), n = audio.currentTime; o.frequency.setValueAtTime(f, n); if (to) o.frequency.exponentialRampToValueAtTime(to, n + len); g.gain.setValueAtTime(vol, n); g.gain.exponentialRampToValueAtTime(0.001, n + len); o.connect(g).connect(audio.destination); o.start(); o.stop(n + len); }
+let water, next = 0, beat = 0;
+function sounds(now) {
+  if (!audio) return;
+  if (!water) { const b = audio.createBuffer(1, audio.sampleRate, audio.sampleRate); b.getChannelData(0).forEach((_, i, d) => d[i] = Math.random() * 2 - 1); const s = audio.createBufferSource(); s.buffer = b; s.loop = true; water = audio.createGain(); s.connect(water).connect(audio.destination); s.start(); }
+  const on = playing && $('sound').value === 'On', r = Math.hypot(S.x, S.z), th = Math.atan2(S.z, S.x);
+  const d = Math.min(Math.abs(r - 440), ...[].map(a => r > 90 && r < 280 ? Math.abs(Math.atan2(Math.sin(th - a), Math.cos(th - a))) * r : 999));
+  water.gain.value = on ? Math.max(0, 1 - d / 60) * 0.08 : 0;
+  if (!on || now < next) return; next = now + 700;
+  tone([262, 294, 330, 392, 440, 392, 330, 294][beat++ % 8], 1.4, 0.04);
+  if (Math.random() < 0.3 && S.time > 5 && S.time < 18) tone(2200, 0.18, 0.05, 3600);
+}
+
+// Joystick and big map
+const big = () => $('map').classList.toggle('big');
+addEventListener('keydown', e => { if (e.code === 'KeyM' && playing) big(); });
+$('map').onclick = big;
+// Joystick removed: the arrow buttons are used on phones
+const stats = document.createElement('div'); stats.id = 'stats'; $('hud').appendChild(stats);
+
+let act = null, seen = null, last = performance.now();
+addEventListener('keydown', e => { if (e.code === 'KeyE' && !e.repeat && playing && act) act(); });
+function extra(now) {
+  requestAnimationFrame(extra);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; act = null;
+  if (!S) return; sounds(now);
+  if (seen !== S) { seen = S; S.stam ??= 100; S.litter ??= []; S.buys ??= 0; S.lastBuys = S.buys; S.lost ??= 0; }
+  if (!playing) return;
+  if (S.buys > S.lastBuys) { S.lastBuys = S.buys; S.stam = 100; if (S.buys % 4 === 0) S.warm = true; }
+  const moving = !S.driving && !flying && (keys.KeyW || keys.KeyS || keys.KeyA || keys.KeyD), cold = height(S.x, S.z) > 250 && !S.warm;
+  const spot = places.find(p => near(p.x, p.z, 9));
+  S.stam = Math.max(0, Math.min(100, S.stam + dt * (spot ? 8 : moving && keys.ShiftLeft ? -3 : moving ? -(cold ? 0.3 : 0.08) : 2)));
+  if (S.stam < 5) keys.ShiftLeft = false;
+  if (spot && S.check !== spot.name) { S.check = spot.name; say('Checkpoint: ' + spot.name); try { localStorage.setItem(load_key, JSON.stringify(S)); } catch (e) {} }
+  if (S.lost < 2) {
+    let [x, z] = at(2300, 2);
+    if (S.lost === 1) { x = S.x + 1.5; z = S.z + 1.5; const a = places[S.route * 4 + 2]; if (near(a.x, a.z, 9)) { S.lost = 2; S.money = (S.money ?? 1000) + 200; say('ස්තූතියි පුතේ! + Rs. 200'); } }
+    lost.position.set(x, height(x, z) + 0.25, z);
+    if (S.lost === 0 && near(x, z, 4)) act = () => { S.lost = 1; say('අතරමං වුණු සීයා අම්බලමට එක්කන් යන්න.'); };
+  } else lost.visible = false;
+  trash.forEach((m, i) => {
+    const [x, z] = at(250 + i * 350, (i % 3) - 1); m.position.set(x, height(x, z) + 0.4, z); m.visible = !S.litter.includes(i);
+    if (m.visible && near(x, z, 2.5)) act = () => { S.litter.push(i); if (S.litter.length === 12) S.money = (S.money ?? 1000) + 500; say('කුණු අහුලා ගත්තා ' + S.litter.length + '/12'); };
+  });
+  const t = now / 1000;
+  monkeys.forEach((g, i) => { const [x, z] = at(350 + i * 540, i % 2 ? 6 : -6); g.position.set(x, height(x, z) + Math.abs(Math.sin(t * 3 + i)) * 0.5, z); g.rotation.y = Math.sin(t + i) * 2; });
+  flies.forEach((m, i) => { m.visible = S.time > 6 && S.time < 18; m.position.set(S.x + Math.sin(t * 0.5 + i) * (4 + i % 5), hero.position.y + 1.5 + Math.sin(t * 2 + i), S.z + Math.cos(t * 0.4 + i * 2) * (4 + i % 7)); m.scale.x = Math.abs(Math.sin(t * 14 + i)); m.rotation.y = i; });
+  fire.visible = S.time > 18.5 || S.time < 5; fire.position.set(S.x, hero.position.y + 2 + Math.sin(t) * 0.4, S.z); fire.rotation.y = t * 0.1;
+  tri.visible = S.time > 5.8 && S.time < 7.8;
+  stats.textContent = `ශක්තිය ${Math.round(S.stam)}% · කුණු ${S.litter.length}/12${cold ? ' · සීතලයි! තොප්පියක් ගන්න' : ''}`;
+  const p = $('prompt'); if (act) p.textContent = 'E: ඔබන්න'; else if (words[p.textContent]) p.textContent = words[p.textContent];
+}
+requestAnimationFrame(extra);
+}
+</script>
+<script>
+{
+// Film-like lighting, surface textures and rougher natural shapes
+renderer.toneMapping = T.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.15;
+const grain = (repeat, low, blot) => {
+  const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d');
+  g.fillStyle = '#e6e6e6'; g.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 2600; i++) { const v = low + Math.random() * (255 - low) | 0; g.fillStyle = `rgb(${v},${v},${v})`; g.fillRect(Math.random() * 128, Math.random() * 128, 1 + Math.random() * blot, 1 + Math.random() * blot); }
+  const t = new T.CanvasTexture(c); t.wrapS = t.wrapT = T.RepeatWrapping; t.repeat.set(repeat, repeat); t.anisotropy = phone ? 2 : 8; return t;
+};
+const soil = grain(260, 110, 5), fine = grain(2, 160, 3), leaf = grain(4, 70, 8), stone = grain(2, 100, 9);
+const rough = geo => { const p = geo.attributes.position; for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i), h = Math.sin(x * 12.9 + y * 78.2 + z * 37.7) * 43758.5, k = 0.75 + (h - Math.floor(h)) * 0.5; p.setXYZ(i, x * k, y * k, z * k); } geo.computeVertexNormals(); };
+rough(crowns.geometry = new T.IcosahedronGeometry(2.5, 1)); rough(bushes.geometry); rough(rocks.geometry);
+scene.traverse(o => {
+  const m = o.material;
+  if (!m || !m.isMeshLambertMaterial || m.map) return;
+  m.map = m.vertexColors ? soil : o === crowns || o === bushes ? leaf : o === rocks ? stone : fine;
+  if (m.vertexColors) m.color.set(0xc4ccb8);
+  else if (!o.isInstancedMesh) m.color.offsetHSL(0, -0.1, 0);
+  m.needsUpdate = true;
+});
+[crowns, bushes].forEach(o => o.material.color.set(0xb9c4ae));
+}
+</script>
+<script>
+{
+// More lifelike player character (only one, so no extra lag)
+const skin = 0x9c6b45, hair = 0x140d09, shirt = 0x2f5f8f, ball = (r, c, x, y, z, sx = 1, sy = 1, sz = 1, p = hero) => { const m = mesh(new T.SphereGeometry(r, 20, 16), c, x, y, z, p); m.scale.set(sx, sy, sz); return m; };
+const torso = hero.children[0];
+torso.geometry = new T.LatheGeometry([[0, -0.36], [0.19, -0.34], [0.17, -0.15], [0.23, 0.12], [0.25, 0.27], [0.19, 0.37], [0.08, 0.41], [0, 0.41]].map(([x, y]) => new T.Vector2(x, y)), 24);
+torso.material = mat(shirt); torso.scale.set(1.05, 1, 0.65);
+ball(0.19, 0x25262b, 0, 0.86, 0, 1, 0.7, 0.75);
+mesh(cyl(0.19, 0.19, 0.06, 20), 0x3a271a, 0, 0.93, 0, hero).scale.z = 0.68;
+[-0.25, 0.25].forEach(x => ball(0.11, shirt, x, 1.45, 0, 1, 0.9, 0.85));
+// face
+[-0.215, 0.215].forEach(x => ball(0.05, skin, x, 1.75, 0, 0.5, 1, 0.75));
+[-0.075, 0.075].forEach(x => { ball(0.04, 0xf4efe8, x, 1.78, 0.19, 1.15, 0.75, 0.5); ball(0.018, hair, x, 1.78, 0.213); mesh(box(0.095, 0.02, 0.025), hair, x, 1.835, 0.205, hero); });
+ball(0.05, 0x8a4a40, 0, 1.648, 0.19, 1.2, 0.35, 0.5);
+ball(0.12, skin, 0, 1.66, 0.075, 1.2, 0.75, 1);
+// hair
+ball(0.232, hair, 0, 1.815, -0.045, 1, 0.82, 1);
+ball(0.1, hair, 0.04, 1.95, 0.09, 1.5, 0.45, 0.9);
+// collar, buttons and backpack
+[-0.07, 0.07].forEach(x => mesh(box(0.11, 0.04, 0.05), 0xf0f0f0, x, 1.57, 0.12, hero).rotation.z = x > 0 ? 0.45 : -0.45);
+[1.46, 1.34, 1.22, 1.1].forEach(y => ball(0.014, 0xf0f0f0, 0, y, y > 1.4 ? 0.165 : 0.15));
+ball(0.21, 0x7a3b1e, 0, 1.22, -0.23, 1, 1.35, 0.65);
+[-0.13, 0.13].forEach(x => mesh(box(0.045, 0.5, 0.03), 0x3a271a, x, 1.3, 0.155, hero));
+}
+</script>
+<script>
+{
+// Mountain detail: rock strata on cliffs, moss and soil on flats, boulders
+const nrm = ground.attributes.normal, col = ground.attributes.color, c = new T.Color(), mix = new T.Color();
+for (let i = 0; i < gp.count; i++) {
+  const x = gp.getX(i), y = gp.getY(i), z = gp.getZ(i), steep = Math.max(0, Math.min(1, (0.85 - nrm.getY(i)) * 3)), n = Math.sin(x * 0.11) * Math.sin(z * 0.13) + Math.sin(x * 0.037 + z * 0.029);
+  c.set(0x3f7d28).lerp(mix.set(0x86b23c), Math.max(0, n * 0.6)).lerp(mix.set(0x1f5a2c), Math.max(0, -n * 0.6)).lerp(mix.set(0x8a6a44), Math.max(0, Math.sin(x * 0.23 - z * 0.19) - 0.7));
+  const band = Math.sin(y * 0.35 + n * 2);
+  c.lerp(mix.set(band > 0.3 ? 0x9b9890 : band > -0.4 ? 0x77746c : 0x5f5a50), steep);
+  if (y > 330) c.lerp(mix.set(0xa9a89c), Math.min(0.7, (y - 330) / 90));
+  col.setXYZ(i, c.r, c.g, c.b);
+}
+col.needsUpdate = true;
+const N = phone ? 700 : 1800, crags = new T.InstancedMesh(rocks.geometry, rocks.material, N), d = new T.Object3D(); scene.add(crags);
+let k = 0;
+for (let i = 0; i < N * 5 && k < N; i++) {
+  const a = Math.random() * 6.283, r = 35 + Math.random() * 280, x = Math.cos(a) * r, z = Math.sin(a) * r;
+  if (pathDist(x, z) < 11) continue;
+  const s = 1.5 + Math.random() * 3.5;
+  d.position.set(x, height(x, z) - s * 0.2, z); d.rotation.set(Math.random(), a, Math.random()); d.scale.set(s, s * (0.7 + Math.random()), s * 0.8); d.updateMatrix();
+  crags.setMatrixAt(k, d.matrix); crags.setColorAt(k++, c.set([0x8f8c84, 0x6f6b62, 0x5d6b4c][i % 3]));
+}
+crags.count = k;
+
+// Physics
+const move0 = move;
+move = (dx, dz) => {
+  let f = 1; const len = Math.hypot(dx, dz), r = Math.hypot(S.x, S.z);
+  if (!S.driving && len) f = Math.max(0.75, Math.min(1.35, 1 - (height(S.x + dx, S.z + dz) - height(S.x, S.z)) / len * 1.2));
+  if (!S.driving && r > 432 && r < 448 && pathDist(S.x, S.z) > 5) f = 0.45;
+  move0(dx * f, dz * f);
+};
+let swingT = -99, last = performance.now(), ps = 0, ph = 0;
+const ring0 = ring; ring = () => { ring0(); swingT = performance.now(); };
+const pebbles = Array.from({ length: 24 }, (_, i) => { const q = spiral[i % 2][60 + i * 150]; return { m: mesh(new T.DodecahedronGeometry(0.22), 0x8d8d88), x: q.x, z: q.z, vx: 0, vz: 0 }; });
+car.rotation.order = 'YXZ'; drone.rotation.order = 'YXZ';
+function physics() {
+  const now = performance.now(), dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!S || !playing || !dt) return;
+  const ease = Math.min(1, dt * 6), accel = (speed - ps) / dt, turn = Math.atan2(Math.sin(S.h - ph), Math.cos(S.h - ph)) / dt; ps = speed; ph = S.h;
+  car.rotation.x += (Math.max(-0.09, Math.min(0.09, -accel * 0.006)) - car.rotation.x) * ease;
+  car.rotation.z += (Math.max(-0.1, Math.min(0.1, turn * speed * 0.005)) - car.rotation.z) * ease;
+  if (S.driving) car.position.y += Math.abs(Math.sin(now * 0.014)) * Math.min(0.06, Math.abs(speed) * 0.004);
+  const age = (now - swingT) / 1000; bell.rotation.z = Math.sin(age * 4.5) * 0.7 * Math.exp(-age * 0.45) + Math.sin(now * 0.002) * 0.03;
+  if (flying) { drone.rotation.x += (((keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0)) * 0.3 - drone.rotation.x) * ease; drone.rotation.z += (((keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0)) * 0.35 - drone.rotation.z) * ease; drone.position.x += Math.sin(now * 0.0013) * dt * 0.8; }
+  if (!S.driving) npcs.forEach(n => {
+    if (!n.g.visible) return;
+    const x = S.x - n.g.position.x, z = S.z - n.g.position.z, m = Math.hypot(x, z);
+    if (m > 0.01 && m < 0.8) { move0(x / m * dt * 2, z / m * dt * 2); n.off = Math.max(-2.5, Math.min(2.5, n.off + (n.off < 0 ? -dt : dt) * 2)); }
+  });
+  pebbles.forEach(p => {
+    const x = p.x - S.x, z = p.z - S.z, m = Math.hypot(x, z);
+    if (!S.driving && m < 0.9 && m > 0.01) { p.vx = x / m * 4; p.vz = z / m * 4; }
+    if (p.vx || p.vz) {
+      p.vx -= (height(p.x + 1, p.z) - height(p.x - 1, p.z)) * 4 * dt; p.vz -= (height(p.x, p.z + 1) - height(p.x, p.z - 1)) * 4 * dt;
+      p.vx *= 1 - dt * 0.9; p.vz *= 1 - dt * 0.9; p.x += p.vx * dt; p.z += p.vz * dt; p.m.rotation.x += dt * 6;
+      if (Math.hypot(p.vx, p.vz) < 0.3) p.vx = p.vz = 0;
+    }
+    p.m.position.set(p.x, height(p.x, p.z) + 0.5, p.z);
+  });
+}
+const render0 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => { physics(); render0(s, cam); };
+}
+</script>
+<script>
+{
+// Birds, stars, moon and a shoulder towel
+mesh(box(0.13, 0.62, 0.06), 0xfff4dc, 0.17, 1.3, 0.19, hero); mesh(box(0.13, 0.08, 0.42), 0xfff4dc, 0.17, 1.62, 0, hero); mesh(box(0.13, 0.05, 0.07), 0xd8342a, 0.17, 1.02, 0.19, hero);
+const sp = [];
+for (let i = 0; i < 700; i++) { const a = Math.random() * 6.283, e = 0.08 + Math.random() * 1.45; sp.push(Math.cos(a) * Math.cos(e) * 700, Math.sin(e) * 700, Math.sin(a) * Math.cos(e) * 700); }
+const sg = new T.BufferGeometry(); sg.setAttribute('position', new T.Float32BufferAttribute(sp, 3));
+const stars = new T.Points(sg, new T.PointsMaterial({ color: 0xffffff, size: 2, sizeAttenuation: false, fog: false })); scene.add(stars);
+const moon = new T.Mesh(new T.SphereGeometry(18, 20, 16), new T.MeshBasicMaterial({ color: 0xfff6d0, fog: false })); scene.add(moon);
+const wing = new T.MeshBasicMaterial({ color: 0x1c2430, side: T.DoubleSide }), wg = new T.PlaneGeometry(2.2, 0.6).translate(1.1, 0, 0).rotateX(-Math.PI / 2);
+const birds = Array.from({ length: 14 }, () => { const g = new T.Group(), w = [new T.Mesh(wg, wing), new T.Mesh(wg, wing)]; w[1].scale.x = -1; g.add(...w); scene.add(g); return { g, w }; });
+function sky2() {
+  requestAnimationFrame(sky2);
+  const t = performance.now() / 1000, time = S && playing ? S.time : 9, night = time > 18.3 || time < 5.5;
+  stars.visible = moon.visible = night; stars.position.copy(camera.position); moon.position.set(camera.position.x - 350, camera.position.y + 330, camera.position.z - 450);
+  birds.forEach((b, i) => {
+    const a = t * 0.08 + i * 0.09, r = 190 + (i % 4) * 14;
+    b.g.visible = !night; b.g.position.set(Math.cos(a) * r, 330 + (i % 5) * 9 + Math.sin(t + i) * 3, Math.sin(a) * r); b.g.rotation.y = -a;
+    b.w[0].rotation.z = Math.sin(t * 6 + i) * 0.5; b.w[1].rotation.z = -b.w[0].rotation.z;
+  });
+}
+requestAnimationFrame(sky2);
+}
+</script>
+<script>
+{
+// Missions along the climb: [text, step index, side offset, reward]
+const Q = [
+  ['පහනක් දල්වන්න', 300, 2, 100],
+  ['මහන්සි වුණු ආච්චිට වතුර දෙන්න', 900, -2, 150],
+  ['නැතිවුණු බෑග් එක හොයන්න', 1800, 3, 200],
+  ['වන්දනාකරුවන් 3 දෙනෙකුට “කරුණාවයි” කියන්න (E)', 3300, 0, 200],
+  ['මහගිරිදඹ ළඟ මල් පූජා කරන්න', 4200, -2, 300]
+];
+[['පාරමුල තොරණ ළඟ වන්දනා ගමන අරඹන්න', 2], ['පැන් ටැංකියෙන් වතුර බෝතලය පුරවන්න', 500], ['වැටුණු පඩිපෙළ පහනක් කෙළින් කරන්න', 700], ['අතරමං වුණු තොප්පිය හොයලා දෙන්න', 1100], ['පාරේ වැටුණු කුණු මල්ල අහුලන්න', 1350], ['ආබාධිත සීයාට සැරයටියක් දෙන්න', 1600], ['තෙහෙට්ටු වුණු දරුවාට පැණිරසක් දෙන්න', 2050], ['නිවුණු පන්දමක් ආයෙත් දල්වන්න', 2300], ['අම්බලම අතුගාන්න', 2550], ['බෞද්ධ කොඩිය නැවත ගැටගහන්න', 2800], ['තුවාල වුණු වන්දනාකරුවෙකුට බෙහෙත් දෙන්න', 3050], ['සීතලෙන් වෙව්ලන කෙනාට පොරවනයක් දෙන්න', 3550], ['නැතිවුණු යතුරු කැරැල්ල හොයන්න', 3800], ['මුදුන ළඟ පහන් පැලට තෙල් දාන්න', 4450], ['හිරු උදාව බලන තැනට ළඟා වෙන්න', 4650]].forEach(([text, i], n) => Q.push([text, i, n % 2 ? 2 : -2, 100 + n * 10]));
+Q.sort((a, b) => a[1] - b[1]);
+const gold = new T.MeshBasicMaterial({ color: 0xffd23f }), gem = new T.Mesh(new T.OctahedronGeometry(0.6), gold); scene.add(gem);
+gem.add(new T.Mesh(new T.CylinderGeometry(0.2, 0.2, 40, 8).translate(0, 20, 0), new T.MeshBasicMaterial({ color: 0xff1e1e, transparent: true, opacity: 0.35, fog: false, depthWrite: false })));
+const halo = new T.Mesh(new T.CylinderGeometry(3, 3, 1.6, 40, 1, true), new T.MeshBasicMaterial({ color: 0xff1e1e, transparent: true, opacity: 0.55, side: T.DoubleSide, depthWrite: false, fog: false })); scene.add(halo);
+const item = new T.Group(); scene.add(item);
+mesh(cyl(0.45, 0.3, 0.3, 12), 0xb8862b, 0, 0.3, 0, item); mesh(new T.ConeGeometry(0.16, 0.45, 8), 0, 0, 0.65, 0, item).material = gold;
+const panel = document.createElement('div'); panel.id = 'quest'; panel.style.cssText = 'top:108px;left:16px;max-width:55vw;color:#ffd23f'; $('hud').appendChild(panel);
+let act = null;
+addEventListener('keydown', e => { if (e.code === 'KeyE' && !e.repeat && playing && act) act(); });
+function done() { const reward = Q[S.q][3]; S.money = (S.money ?? 1000) + reward; S.q++; S.qn = 0; delete S.qb; say('Mission සම්පූර්ණයි! + Rs. ' + reward); }
+function quests() {
+  requestAnimationFrame(quests); act = null;
+  if (!S || !playing) return;
+  S.q ??= 0; S.qn ??= 0;
+  const m = Q[S.q];
+  gem.visible = item.visible = !!m && !flying;
+  if (!m) { panel.textContent = '★ සියලු missions සම්පූර්ණයි!'; return; }
+  const P = spiral[S.route], q = P[m[1]], k = 1 + m[2] / q.r, x = q.x * k, z = q.z * k, y = height(x, z), me = idxAt(S.route, Math.hypot(S.x, S.z)), talk = m[1] === 3300;
+  gem.position.set(x, y + 3 + Math.sin(performance.now() / 300) * 0.3, z); gem.rotation.y += 0.04; halo.visible = gem.visible; halo.position.set(x, y + 0.8, z); map.fillStyle = '#ff2020'; map.beginPath(); map.arc(90 + x * 0.16, 90 + z * 0.16, 5, 0, 7); map.fill(); halo.scale.setScalar(1 + Math.sin(performance.now() / 200) * 0.06); item.position.set(x, y, z); item.visible = !talk;
+  panel.textContent = `★ ${S.q + 1}/${Q.length} ${m[0]}${talk ? ' (' + S.qn + '/3)' : ''} · ${Math.abs(m[1] - me)} m`;
+  if (S.driving) return;
+  if (talk) {
+    const n = npcs.find(n => n.g.visible && !n.greeted && near(n.g.position.x, n.g.position.z, 3));
+    if (n) { act = () => { n.greeted = true; say('කරුණාවයි!'); if (++S.qn >= 3) done(); }; $('prompt').textContent = 'E: “කරුණාවයි” කියන්න'; }
+  } else if (near(x, z, 3.5)) {
+    S.hold = keys.KeyE ? (S.hold || 0) + 1 / 60 : 0;
+    const n = Math.min(10, Math.floor(S.hold / 2.5 * 10));
+    $('prompt').textContent = 'E අල්ලාගෙන ඉන්න: ' + '■'.repeat(n) + '□'.repeat(10 - n);
+    if (S.hold >= 2.5) { S.hold = 0; done(); }
+  } else S.hold = 0;
+  if (act) $('prompt').textContent = 'E: Mission';
+}
+// Jump straight to the current mission ring
+const go = document.createElement('button'); go.className = 'pad'; go.textContent = '🔴 Mission'; go.style.cssText = 'top:8px;left:50%;transform:translateX(-50%);width:auto;height:40px;padding:0 14px;border-radius:20px;background:#c41616';
+const jump = () => {
+  if (!S || !playing || !Q[S.q || 0]) return;
+  const i = Q[S.q || 0][1], P = spiral[S.route], a = P[Math.max(0, i - 2)], b = P[i];
+  S.driving = false; flying = drone.visible = false; speed = 0; S.x = a.x; S.z = a.z; yaw = Math.atan2(a.x - b.x, a.z - b.z); if (i < 8) { S.x = b.x * (1 + 7 / b.r); S.z = b.z * (1 + 7 / b.r); yaw = Math.atan2(S.x - b.x, S.z - b.z); }
+  pitch = 0.45; S.view = 3; say('රතු රවුම ඉස්සරහා');
+};
+
+addEventListener('keydown', e => { if (e.code === 'KeyN' && !e.repeat) jump(); });
+addEventListener('error', e => { $('note').textContent = 'Error: ' + e.message; });
+requestAnimationFrame(quests);
+}
+</script>
+<style>#hud #left{position:fixed;top:8px;left:10px;max-width:55vw;display:flex;flex-direction:column;align-items:flex-start;gap:3px;font-size:14px;pointer-events:none}#hud #left>div{position:static!important;max-width:100%!important;background:#0009;padding:2px 8px;border-radius:5px}#left #quest{font-size:16px}</style>
+<script>
+{ const left = document.createElement('div'); left.id = 'left'; ['quest', 'mission', 'stats', 'info'].forEach(id => left.appendChild($(id))); $('hud').appendChild(left); }
+</script>
+<script>
+{
+// Taller trees
+const m = new T.Matrix4(), p = new T.Vector3(), q = new T.Quaternion(), s = new T.Vector3();
+for (let i = 0; i < MAXT; i++) {
+  trunks.getMatrixAt(i, m); m.decompose(p, q, s);
+  const k = s.x, base = p.y - 1.5 * k;
+  p.y = base + 2.8 * k; s.set(k * 1.2, k * 1.85, k * 1.2); trunks.setMatrixAt(i, m.compose(p, q, s));
+  crowns.getMatrixAt(i, m); m.decompose(p, q, s);
+  p.y = base + 7.2 * k; s.set(k * 1.15, k * 1.55, k * 1.15); crowns.setMatrixAt(i, m.compose(p, q, s));
+}
+trunks.instanceMatrix.needsUpdate = crowns.instanceMatrix.needsUpdate = true;
+}
+</script>
+<script>
+{
+// Ten times more trees, using a very light tree shape
+const N = phone ? 16000 : 40000, geo = new T.IcosahedronGeometry(2.4, 0);
+{ const p = geo.attributes.position, nr = geo.attributes.normal, v = new T.Vector3(); for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i).normalize(); nr.setXYZ(i, v.x, v.y, v.z); } }
+geo.scale(1, 1.15, 1).translate(0, 5, 0);
+const wood = new T.InstancedMesh(new T.CylinderGeometry(0.22, 0.38, 4, 4, 1, true).translate(0, 2, 0), mat(0x6a4526), N); wood.frustumCulled = false; scene.add(wood);
+const forest = new T.InstancedMesh(geo, new T.MeshLambertMaterial({ map: crowns.material.map }), N), d = new T.Object3D(), c = new T.Color();
+forest.frustumCulled = false; scene.add(forest);
+let n = 0;
+for (let i = 0; i < N * 3 && n < N; i++) {
+  const a = Math.random() * 6.283, r = 34 + Math.sqrt(Math.random()) * 520, x = Math.cos(a) * r, z = Math.sin(a) * r;
+  if (onPath(x, z) || pathDist(x, z) < 6 || (r > 428 && r < 452)) continue;
+  const s = 0.55 + Math.random() * 0.9;
+  d.position.set(x, height(x, z) - 0.5, z); d.rotation.y = a * 3; d.scale.set(s, s * (0.9 + Math.random() * 0.6), s); d.updateMatrix();
+  wood.setMatrixAt(n, d.matrix); forest.setMatrixAt(n, d.matrix); forest.setColorAt(n++, c.set([0x6fc24a, 0x4fae45, 0x8ccf4a, 0x3c9a50, 0xa9cf55][i % 5]));
+}
+forest.count = wood.count = n;
+}
+</script>
+<script>
+{
+// Car parks beside the village on both routes
+const inPark = (x, z) => dirs.some(d => { const r = x * d.x + z * d.z, o = z * d.x - x * d.z; return r > 389 && r < 422 && o > 4 && o < 29; });
+const m = new T.Matrix4(), v = new T.Vector3(), zero = new T.Matrix4().makeScale(0, 0, 0);
+scene.children.forEach(obj => { if (!obj.isInstancedMesh) return; for (let i = 0; i < obj.count; i++) { obj.getMatrixAt(i, m); v.setFromMatrixPosition(m); if (inPark(v.x, v.z)) obj.setMatrixAt(i, zero); } obj.instanceMatrix.needsUpdate = true; });
+for (let i = solids.length - 1; i >= 0; i--) if (inPark(solids[i][0], solids[i][1])) solids.splice(i, 1);
+dirs.forEach(d => {
+  const at = (r, o) => [d.x * r - d.z * o, d.z * r + d.x * o];
+  const slab = (r0, r1, o0, o1, color, lift) => {
+    const g = new T.PlaneGeometry(1, 1, 12, 8), p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) { const [x, z] = at(r0 + (p.getX(i) + 0.5) * (r1 - r0), o0 + (p.getY(i) + 0.5) * (o1 - o0)); p.setXYZ(i, x, height(x, z) + lift, z); }
+    g.computeVertexNormals(); const s = new T.Mesh(g, new T.MeshLambertMaterial({ color, side: T.DoubleSide })); scene.add(s);
+  };
+  slab(392, 420, 4.4, 27, 0x4a4d52, 0.3);
+  for (let r = 394; r <= 419; r += 5) slab(r - 0.1, r + 0.1, 18, 26, 0xffffff, 0.42);
+  [0x1f62c9, 0xf2f2f2, 0x2f9e4f, 0xf2b01e].forEach((color, i) => {
+    const [x, z] = at(396.5 + i * 5, 22), c = car.clone();
+    c.visible = true; c.position.set(x, height(x, z) + 0.25, z); c.rotation.set(0, Math.atan2(d.z, -d.x), 0);
+    c.traverse(o => { if (o.material && o.material.color && o.material.color.getHex() === 0xd01f1f) { o.material = o.material.clone(); o.material.color.set(color); } });
+    scene.add(c); solids.push([x, z, 1.7]);
+  });
+  const [sx, sz] = at(391, 6.5), y = height(sx, sz);
+  mesh(cyl(0.1, 0.1, 3), 0x555555, sx, y + 1.5, sz);
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64; const g = cv.getContext('2d');
+  g.fillStyle = '#1356c4'; g.fillRect(0, 0, 64, 64); g.fillStyle = '#fff'; g.font = 'bold 48px sans-serif'; g.textAlign = 'center'; g.fillText('P', 32, 49);
+  const sign = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(cv) })); sign.scale.set(2, 2, 1); sign.position.set(sx, y + 3.6, sz); scene.add(sign);
+});
+}
+</script>
+<script>
+{
+// A more beautiful summit temple
+const gold = new T.MeshPhongMaterial({ color: 0xf2b84b, emissive: 0x5a3a00, shininess: 90 });
+const gild = (geo, x, y, z) => { const m = new T.Mesh(geo, gold); m.position.set(x, top0 + y, z); scene.add(m); return m; };
+[-4, 4].forEach(x => [-4, 4].forEach(z => { gild(cyl(0.42, 0.42, 0.35, 16), x, 4, z); gild(cyl(0.45, 0.45, 0.35, 16), x, 0.4, z); }));
+[[0, 4.1], [0, -4.1], [4.1, 0], [-4.1, 0]].forEach(([x, z]) => gild(box(x ? 0.25 : 8.4, 0.3, x ? 8.4 : 0.25), x, 4.15, z));
+gild(new T.ConeGeometry(0.35, 2.4, 12), 0, 9, 0);
+for (let i = 0; i < 36; i++) {
+  const a = i / 36 * 6.283, x = Math.cos(a) * 5.6, z = Math.sin(a) * 5.6;
+  gild(cyl(0.22, 0.08, 0.25, 8), x, 0.4, z);
+  mesh(new T.ConeGeometry(0.09, 0.3, 6), 0, x, top0 + 0.68, z).material = new T.MeshBasicMaterial({ color: 0xffa424 });
+  mesh(new T.SphereGeometry(0.18, 8, 6), [0xff5fa2, 0xffffff, 0xb56bff][i % 3], x * 0.82, top0 + 0.35, z * 0.82);
+}
+mesh(cyl(0.12, 0.16, 10, 8), 0xf1ead8, -15, top0 + 5, 3); gild(new T.SphereGeometry(0.35, 12, 10), -15, 10.2, 3);
+for (let i = 0; i < 8; i++) for (let j = 1; j < 12; j++) {
+  const a = i / 8 * 6.283, f = j / 12;
+  mesh(box(0.45, 0.35, 0.04), [0x1e50c8, 0xffd21f, 0xd82020, 0xffffff, 0xff8a1f][j % 5], -15 + Math.cos(a) * 9 * f, top0 + 10 - 6.5 * f, 3 + Math.sin(a) * 9 * f).rotation.y = -a;
+}
+
+// Pilgrims worshipping at the temple and climbing the last stairs
+const many = phone ? 14 : 26;
+const worshippers = Array.from({ length: many }, (_, i) => { const g = person([0xffffff, 0xffffff, 0xf0e6d0, 0xffffff][i % 4]); g.rotation.order = 'YXZ'; return { g, a: i / many * 6.283, far: 7.5 + (i % 3) * 2.2, t: i * 1.7 }; });
+const climbers = Array.from({ length: many }, (_, i) => ({ g: person([0xffffff, 0xc0552f, 0x3d7a8c, 0xf0e6d0][i % 4]), route: i % 2, s: i * 17 }));
+let last = performance.now();
+function crowd(now) {
+  requestAnimationFrame(crowd);
+  const dt = Math.min(0.05, (now - last) / 1000), t = now / 1000; last = now;
+  const top = Math.hypot(camera.position.x, camera.position.z) < 140;
+  worshippers.forEach(w => {
+    w.g.visible = top; if (!top) return;
+    const phase = (t * 0.12 + w.t) % 4, walking = phase > 2.6;
+    if (walking) w.a += dt * 0.12;
+    w.g.position.set(Math.cos(w.a) * w.far, top0 + 0.25, Math.sin(w.a) * w.far);
+    w.g.rotation.y = walking ? Math.atan2(-Math.sin(w.a), Math.cos(w.a)) : Math.atan2(-Math.cos(w.a), -Math.sin(w.a));
+    w.g.rotation.x = walking ? 0 : Math.max(0, Math.sin(t * 1.3 + w.t)) * 0.35;
+    swing(w.g, t * 5 + w.t, walking ? 0.4 : 0);
+    if (!walking) w.g.arms.forEach(a => a.rotation.x = -1.3);
+  });
+  climbers.forEach((c, i) => {
+    c.s = (c.s + dt * 1.2) % 260;
+    const P = spiral[c.route], q = P[Math.floor(P.length - 262 + c.s)], n = P[Math.floor(P.length - 261 + c.s)], k = 1 + ((i % 3) - 1) * 1.3 / q.r;
+    c.g.position.set(q.x * k, height(q.x, q.z) + 0.25, q.z * k); c.g.rotation.y = Math.atan2(n.x - q.x, n.z - q.z);
+    c.g.visible = c.g.position.distanceTo(camera.position) < 90; swing(c.g, t * 6 + i, 0.5);
+  });
+}
+requestAnimationFrame(crowd);
+}
+</script>
+<script>
+{
+// Cable car lift: 5 seconds between the village and the summit
+const lifts = dirs.map(d => {
+  const low = V(d.x * 335 + d.z * 8, 0, d.z * 335 - d.x * 8), high = V(d.x * 17, 0, d.z * 17);
+  low.y = height(low.x, low.z) + 6; high.y = height(high.x, high.z) + 6;
+  const a1 = Math.atan2(low.z, low.x), diff = ((Math.atan2(high.z, high.x) - a1) % 6.28318 + 6.28318) % 6.28318, r1 = Math.hypot(low.x, low.z);
+  const path = f => { // five laps around the mountain
+    if (f <= 0) return low.clone(); if (f >= 1) return high.clone();
+    const a = a1 + f * (5 * 6.28318 + diff), r = r1 + (17 - r1) * f;
+    return V(Math.cos(a) * r, 440 * Math.pow(1 - r / 420, 1.6) + 6 + 18 * Math.min(1, f * 12, (1 - f) * 12), Math.sin(a) * r);
+  };
+  scene.add(new T.Mesh(new T.TubeGeometry(new T.CatmullRomCurve3(Array.from({ length: 300 }, (_, i) => path(i / 299))), 600, 0.09, 5), mat(0x333333)));
+  for (let i = 0; i <= 40; i++) { const p = path(i / 40), g = height(p.x, p.z); mesh(cyl(0.3, 0.45, Math.max(1, p.y - g), 6), 0x8a9099, p.x, (p.y + g) / 2, p.z); }
+  [low, high].forEach(p => {
+    const g = height(p.x, p.z);
+    mesh(box(5, 0.4, 5), 0xf2b01e, p.x, g + 0.3, p.z);
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 64; const c = cv.getContext('2d');
+    c.fillStyle = '#1356c4'; c.fillRect(0, 0, 256, 64); c.fillStyle = '#fff'; c.font = 'bold 36px sans-serif'; c.textAlign = 'center'; c.fillText('LIFT ↑↓', 128, 45);
+    const s = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(cv) })); s.scale.set(5, 1.25, 1); s.position.set(p.x, g + 8.5, p.z); scene.add(s);
+  });
+  return { low, high, path };
+});
+const cabin = new T.Group(); scene.add(cabin);
+// Realistic gondola: origin is on the cable, floor 3.2 below, sliding door on +z
+const glass = new T.MeshPhongMaterial({ color: 0xbfe6ff, transparent: true, opacity: 0.25, shininess: 150, side: T.DoubleSide, depthWrite: false });
+const pane = (w, h, x, y, z, parent) => { const p = new T.Mesh(box(w, h, 0.05), glass); p.position.set(x, y, z); parent.add(p); return p; };
+mesh(box(3, 0.25, 3), 0x8a1212, 0, -3.2, 0, cabin); mesh(box(3.2, 0.3, 3.2), 0xc41616, 0, -0.65, 0, cabin); mesh(box(2.4, 0.2, 2.4), 0xdddddd, 0, -0.42, 0, cabin);
+mesh(cyl(0.1, 0.1, 0.5), 0x333333, 0, -0.2, 0, cabin); mesh(box(0.3, 0.25, 1.4), 0x333333, 0, 0, 0, cabin); [-0.5, 0.5].forEach(z => mesh(cyl(0.22, 0.22, 0.15, 14), 0x555555, 0, 0.18, z, cabin).rotation.z = 1.5708);
+[-1.42, 1.42].forEach(x => [-1.42, 1.42].forEach(z => mesh(box(0.14, 2.4, 0.14), 0xeeeeee, x, -1.9, z, cabin)));
+[[-1.42, 1.5708], [1.42, 1.5708], [-1.42, 0]].forEach(([v, ry]) => { const g = new T.Group(); g.rotation.y = ry; cabin.add(g); mesh(box(2.8, 0.9, 0.08), 0xc41616, 0, -2.65, ry ? v : -1.42, g); pane(2.8, 1.35, 0, -1.5, ry ? v : -1.42, g); });
+[-1.05, 1.05].forEach(x => { mesh(box(0.65, 0.9, 0.08), 0xc41616, x, -2.65, 1.42, cabin); pane(0.65, 1.35, x, -1.5, 1.42, cabin); });
+mesh(box(2.4, 0.15, 0.6), 0x6b4a2a, 0, -2.6, -0.95, cabin);
+const slide = new T.Group(); cabin.add(slide); mesh(box(1.45, 0.9, 0.08), 0xf2b01e, 0, -2.65, 1.5, slide); pane(1.45, 1.35, 0, -1.5, 1.5, slide); mesh(box(1.45, 0.1, 0.1), 0x222222, 0, -0.82, 1.5, slide);
+const rider = person(0x2f5f8f); cabin.add(rider); rider.position.set(0, -3.5, -0.8); rider.visible = false;
+const sit = (p, on) => p.legs.forEach(l => { l.rotation.x = on ? -1.5 : 0; l.knee.rotation.x = on ? 1.5 : 0; });
+sit(rider, true);
+
+// Station stairs, one set for each end
+const stations = lifts.flatMap(L => [L.low, L.high]).map(p => {
+  const out = V(p.x, 0, p.z).normalize(), floor = p.y - 3.08, foot = V(p.x + out.x * 6, 0, p.z + out.z * 6); foot.y = height(foot.x, foot.z);
+  for (let i = 0; i < 10; i++) { const f = (i + 0.5) / 10, y = foot.y + (floor - foot.y) * f; mesh(box(2, 0.22, 0.46), 0xbdb3a0, p.x + out.x * (6 - f * 4.4), y - 0.11, p.z + out.z * (6 - f * 4.4)).rotation.y = Math.atan2(out.x, out.z); }
+  return { p, out, foot, top: V(p.x + out.x * 1.7, floor, p.z + out.z * 1.7) };
+});
+const park = st => { cabin.position.copy(st.p); cabin.rotation.y = Math.atan2(st.out.x, st.out.z); };
+park(stations[0]);
+
+// Door animations for the lift and the car
+const door = new T.Group(); door.position.set(-1.16, 0, 0.75); door.visible = false; car.add(door);
+mesh(box(0.1, 0.75, 1.35), 0xf2b01e, 0, 0.98, -0.68, door).material = paint; mesh(box(0.05, 0.07, 0.25), 0xd5d9de, -0.07, 1.18, -1.08, door); mesh(box(0.06, 0.55, 1.1), 0x1b3444, 0.12, 1.63, -0.7, door);
+let cut = null, prevS = null, prevDriving = false;
+const clamp = v => Math.max(0, Math.min(1, v)), ease = (a, b, u) => a.clone().lerp(b, clamp(u));
+const pose = (p, face, walking, t) => { hero.visible = true; hero.position.copy(p); hero.rotation.y = face; swing(hero, t * 9, walking ? 0.6 : 0); };
+const boardLift = (st, start) => {
+  park(st); const seat = V(st.p.x - st.out.x * 0.8, st.top.y, st.p.z - st.out.z * 0.8), face = Math.atan2(-st.out.x, -st.out.z);
+  cut = { t: 0, len: 4.4, end: () => { rider.visible = true; sit(hero, false); start(); }, step: t => {
+    slide.position.x = 1.45 * (t < 3.2 ? clamp(t - 0.2) : clamp(1 - (t - 3.2)));
+    if (t < 1.8) pose(ease(st.foot, st.top, t / 1.8), face, true, t); else if (t < 2.6) pose(ease(st.top, seat, (t - 1.8) / 0.8), face, true, t);
+    else { pose(V(seat.x, seat.y - 0.3, seat.z), face + 3.14159, false, t); sit(hero, true); }
+    return [V(st.p.x + st.out.x * 8 - st.out.z * 6, st.top.y + 2.5, st.p.z + st.out.z * 8 + st.out.x * 6), V(st.top.x, st.top.y + 0.6, st.top.z)];
+  } };
+};
+const arrive = up => {
+  const st = stations[S.route * 2 + (up ? 1 : 0)], face = Math.atan2(st.out.x, st.out.z); park(st); rider.visible = false; S.x = st.foot.x; S.z = st.foot.z;
+  cut = { t: 0, len: 3.6, end: () => {}, step: t => {
+    slide.position.x = 1.45 * (t < 2.6 ? clamp(t) : clamp(1 - (t - 2.6)));
+    if (t < 1) pose(V(st.p.x, st.top.y, st.p.z), face, false, t); else pose(ease(V(st.p.x, st.top.y, st.p.z), st.top, (t - 1) / 0.6).lerp(st.foot, clamp((t - 1.6) / 1.6)), face, t < 3.2, t);
+    return [V(st.p.x + st.out.x * 9 - st.out.z * 6, st.top.y + 2.5, st.p.z + st.out.z * 9 + st.out.x * 6), V(st.top.x, st.top.y, st.top.z)];
+  } };
+};
+const carCut = entering => {
+  const h = S.h, at = (x, z, y) => V(S.cx + Math.cos(h) * x + Math.sin(h) * z, height(S.cx, S.cz) + y, S.cz - Math.sin(h) * x + Math.cos(h) * z);
+  const outside = at(-2.4, 0, 0.25), seat = at(-0.6, 0, -0.1), cam = at(-6.5, 2.5, 3), look = at(-1, 0, 1.1), face = h + 1.5708;
+  if (!entering) { S.x = outside.x; S.z = outside.z; }
+  cut = { t: 0, len: 3, end: () => { door.rotation.y = 0; door.visible = false; sit(hero, false); }, step: t => {
+    door.visible = true;
+    door.rotation.y = 1.25 * (t < 2.3 ? clamp(t / 0.6) : clamp((3 - t) / 0.6));
+    const u = clamp((t - 0.7) / 1), p = entering ? ease(outside, seat, u) : ease(seat, outside, u), inside = entering ? u > 0.8 : u < 0.2;
+    pose(p, entering ? face : face + 3.14159, u > 0 && u < 1 && !inside, t); sit(hero, inside); if (inside) hero.rotation.y = h;
+    if (entering && t > 2.6) hero.visible = false;
+    return [cam, look];
+  } };
+};
+let cutLast = performance.now();
+const render3 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  const now = performance.now(), dt = Math.min(0.1, (now - cutLast) / 1000); cutLast = now;
+  if (S && playing) {
+    if (S !== prevS) { prevS = S; prevDriving = S.driving; cut = null; }
+    else if (S.driving !== prevDriving) { prevDriving = S.driving; carCut(S.driving); }
+    if (cut) {
+      for (const k in keys) keys[k] = false; speed = 0; cut.t += dt;
+      const [from, to] = cut.step(Math.min(cut.t, cut.len)); cam.position.copy(from); cam.lookAt(to);
+      if (cut.t >= cut.len) { const end = cut.end; cut = null; end(); }
+    }
+  }
+  render3(s, cam);
+};
+let ride = null;
+const board = () => {
+  if (!S || !playing || ride || cut || S.driving || flying) return;
+  const L = lifts[S.route], up = near(L.low.x, L.low.z, 8);
+  if (up || near(L.high.x, L.high.z, 8)) boardLift(stations[S.route * 2 + (up ? 0 : 1)], () => ride = { path: L.path, t: 0, last: performance.now(), up });
+};
+addEventListener('keydown', e => { if (e.code === 'KeyE' && !e.repeat) board(); });
+const render1 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  if (ride && playing) {
+    const now = performance.now(); ride.t += Math.min(0.1, (now - ride.last) / 1000) / 40 * (keys.ShiftLeft ? 8 : 1); ride.last = now;
+    const f = Math.min(1, ride.t); cabin.position.copy(ride.path(ride.up ? f : 1 - f)); cabin.rotation.y = Math.atan2(cabin.position.x, cabin.position.z);
+    S.x = cabin.position.x; S.z = cabin.position.z; hero.visible = false;
+    const d = dirs[S.route], out = Math.hypot(S.x, S.z) || 1; cam.position.set(cabin.position.x * (1 + 20 / out), cabin.position.y + 6, cabin.position.z * (1 + 20 / out)); cam.lookAt(cabin.position.x, cabin.position.y - 2, cabin.position.z);
+    if (f === 1) { const up = ride.up; yaw = Math.atan2(d.x, d.z) + (up ? 0 : Math.PI); ride = null; arrive(up); }
+  }
+  render1(s, cam);
+};
+function hint() {
+  requestAnimationFrame(hint);
+  if (!S || !playing || S.driving || flying) return;
+  const L = lifts[S.route];
+  if (ride) $('prompt').textContent = 'Lift... ' + Math.ceil(40 * (1 - ride.t));
+  else if (near(L.low.x, L.low.z, 8) || near(L.high.x, L.high.z, 8)) $('prompt').textContent = 'E: Lift';
+}
+requestAnimationFrame(hint);
+}
+</script>
+<script>
+{
+// Road all the way around the mountain
+const band = (a, b, c, y) => { const r = new T.Mesh(new T.RingGeometry(a, b, 180), new T.MeshLambertMaterial({ color: c })); r.rotation.x = -Math.PI / 2; r.position.y = y; scene.add(r); };
+band(422.5, 431.5, 0x3a3d42, 0.32); band(426.8, 427.2, 0xffd21f, 0.34);
+const m = new T.Matrix4(), v = new T.Vector3(), zero = new T.Matrix4().makeScale(0, 0, 0), onRing = (x, z) => { const r = Math.hypot(x, z); return r > 421 && r < 432; };
+scene.children.forEach(o => { if (!o.isInstancedMesh) return; for (let i = 0; i < o.count; i++) { o.getMatrixAt(i, m); v.setFromMatrixPosition(m); if (onRing(v.x, v.z)) o.setMatrixAt(i, zero); } o.instanceMatrix.needsUpdate = true; });
+for (let i = solids.length - 1; i >= 0; i--) if (onRing(solids[i][0], solids[i][1])) solids.splice(i, 1);
+
+// Ten kinds of animals: name, colour, size, leg length, neck height, count
+const kinds = [['අලියා', 0x7c7f84, 2.6, 0.9, 0.3], ['දිවියා', 0xd9a23c, 1.1, 0.7, 0.35], ['මුවා', 0xa9713d, 1, 1, 0.8], ['වල් ඌරා', 0x4a3a30, 0.9, 0.45, 0.1], ['මී හරකා', 0x34302e, 1.5, 0.7, 0.3], ['මොනරා', 0x1565c0, 0.6, 0.7, 0.9], ['බල්ලා', 0xc99a62, 0.6, 0.7, 0.5], ['හාවා', 0xd8d2c8, 0.4, 0.4, 0.5], ['දඬු ලේනා', 0x7a2f1f, 0.45, 0.3, 0.5], ['තලගොයා', 0x55603a, 0.8, 0.18, 0.05]];
+const zoo = [];
+kinds.forEach(([name, color, s, leg, neck], k) => {
+  for (let n = 0; n < (phone ? 4 : 7); n++) {
+    const g = new T.Group(), body = new T.Group(); body.scale.setScalar(s); g.add(body); scene.add(g);
+    const ball = (r, c, x, y, z, sx = 1, sy = 1, sz = 1) => { const b = mesh(new T.SphereGeometry(r, 10, 8), c, x, y, z, body); b.scale.set(sx, sy, sz); return b; };
+    const hy = leg + 0.35, head = hy + neck * 0.7;
+    ball(0.45, color, 0, hy, 0, 0.8, 0.8, 1.45); ball(0.26, color, 0, head, 0.75);
+    mesh(cyl(0.12, 0.18, Math.max(0.2, neck), 6), color, 0, (hy + head) / 2, 0.6, body).rotation.x = 0.5;
+    [-0.08, 0.08].forEach(x => ball(0.04, 0x111111, x, head + 0.07, 0.98));
+    const legs = (k === 5 ? [[-0.15, 0], [0.15, 0]] : [[-0.25, 0.4], [0.25, 0.4], [-0.25, -0.4], [0.25, -0.4]]).map(([x, z]) => mesh(cyl(0.09, 0.08, leg, 6), k === 5 ? 0x8a7a66 : color, x, leg / 2, z, body));
+    mesh(cyl(0.02, 0.07, 0.8, 5), color, 0, hy, -0.95, body).rotation.x = k === 8 ? 0.6 : -1.1;
+    if (k === 0) { [-0.33, 0.33].forEach(x => ball(0.3, color, x, head, 0.68, 0.25, 1.2, 1)); mesh(cyl(0.11, 0.05, 1.1, 8), color, 0, head - 0.55, 1.05, body).rotation.x = -0.25; [-0.13, 0.13].forEach(x => mesh(cyl(0.01, 0.05, 0.5, 6), 0xfff6e0, x, head - 0.2, 1.1, body).rotation.x = 2); }
+    else [-0.14, 0.14].forEach(x => mesh(new T.ConeGeometry(0.07, k === 7 ? 0.55 : k === 4 ? 0.4 : 0.2, 6), k === 4 ? 0xcfc6b0 : color, x, head + (k === 7 ? 0.45 : 0.27), 0.72, body).rotation.z = k === 4 ? -x * 6 : 0);
+    if (k === 1) for (let i = 0; i < 14; i++) ball(0.06, 0x2b1a0a, Math.sin(i * 2.4) * 0.34, hy + 0.12 + Math.cos(i * 1.7) * 0.16, -0.55 + i * 0.085);
+    if (k === 2) [-0.1, 0.1].forEach(x => mesh(cyl(0.015, 0.025, 0.55, 5), 0x5a4026, x * 1.8, head + 0.5, 0.68, body).rotation.z = -x * 4);
+    if (k === 5) for (let i = -4; i <= 4; i++) { ball(0.45, 0x1e8a5a, Math.sin(i * 0.28) * 0.9, hy + Math.cos(i * 0.28) * 0.9, -0.6, 0.22, 1, 0.08).rotation.z = -i * 0.28; ball(0.09, 0x2450d8, Math.sin(i * 0.28) * 1.2, hy + Math.cos(i * 0.28) * 1.2, -0.55); }
+    let x, z;
+    for (let tries = 0; tries < 50; tries++) {
+      const a = Math.random() * 6.283, r = n % 2 ? 405 + Math.random() * 14 : 60 + Math.random() * 280;
+      x = Math.cos(a) * r; z = Math.sin(a) * r;
+      if (n === 0) { const q = spiral[k % 2][40 + k * 45]; x = q.x * (1 + 9 / q.r); z = q.z * (1 + 9 / q.r); }
+      if (n === 0 || pathDist(x, z) > 10) break;
+    }
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 64; const c = cv.getContext('2d');
+    c.fillStyle = '#000a'; c.fillRect(0, 0, 256, 64); c.fillStyle = '#fff'; c.font = '30px sans-serif'; c.textAlign = 'center'; c.fillText(name, 128, 42);
+    const tag = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(cv) })); tag.scale.set(2.4, 0.6, 1); tag.position.y = (head + 0.9) * s; g.add(tag);
+    zoo.push({ g, legs, x, z, w: (n % 2 ? 1 : -1) * (0.15 + 0.1 / s), p: n * 1.7 + k });
+  }
+});
+function wander() {
+  requestAnimationFrame(wander);
+  const t = performance.now() / 1000;
+  zoo.forEach(a => {
+    a.g.visible = Math.hypot(camera.position.x - a.x, camera.position.z - a.z) < (phone ? 80 : 200);
+    if (!a.g.visible) return;
+    const u = t * a.w + a.p, x = a.x + Math.cos(u) * 3, z = a.z + Math.sin(u) * 3;
+    a.g.position.set(x, height(x, z), z); a.g.rotation.y = Math.atan2(-Math.sin(u) * a.w, Math.cos(u) * a.w);
+    a.legs.forEach((l, i) => l.rotation.x = Math.sin(t * 4 + (i % 3 ? Math.PI : 0)) * 0.35);
+  });
+}
+requestAnimationFrame(wander);
+}
+</script>
+<script>
+{
+// Road follows the hillside
+scene.children.forEach(o => {
+  const g = o.geometry && o.geometry.parameters;
+  if (!g || g.width !== 9 || g.height !== 0.3) return;
+  const x = o.position.x, z = o.position.z, fx = Math.sin(o.rotation.y) * 2, fz = Math.cos(o.rotation.y) * 2;
+  const back = height(x - fx, z - fz), front = height(x + fx, z + fz);
+  o.rotation.order = 'YXZ'; o.rotation.x = Math.atan((back - front) / 4); o.position.y = (back + front) / 2 + 0.1;
+});
+// All four wheels sit on the slope: the car's parts tilt together with the ground
+const body = new T.Group(); body.rotation.order = 'YXZ';
+while (car.children.length) body.add(car.children[0]);
+car.add(body);
+const render2 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  const h = car.rotation.y, p = car.position, fx = Math.sin(h) * 1.45, fz = Math.cos(h) * 1.45, sx = Math.cos(h) * 1.1, sz = -Math.sin(h) * 1.1;
+  const front = height(p.x + fx, p.z + fz), back = height(p.x - fx, p.z - fz), plus = height(p.x + sx, p.z + sz), minus = height(p.x - sx, p.z - sz);
+  body.rotation.x = Math.atan((back - front) / 2.9); body.rotation.z = Math.atan((plus - minus) / 2.2);
+  body.position.y = (front + back) / 2 + 0.2 - p.y;
+  render2(s, cam);
+};
+// No trees or bushes hanging over the road
+const m = new T.Matrix4(), v = new T.Vector3(), zero = new T.Matrix4().makeScale(0, 0, 0);
+const byRoad = (x, z) => Math.hypot(x, z) > 322 && dirs.some(d => x * d.x + z * d.z > 0 && Math.abs(x * d.z - z * d.x) < 14);
+scene.children.forEach(o => {
+  if (!o.isInstancedMesh) return;
+  for (let i = 0; i < o.count; i++) { o.getMatrixAt(i, m); v.setFromMatrixPosition(m); if (byRoad(v.x, v.z)) o.setMatrixAt(i, zero); }
+  o.instanceMatrix.needsUpdate = true;
+});
+for (let i = solids.length - 1; i >= 0; i--) if (solids[i][3] !== undefined && byRoad(solids[i][0], solids[i][1])) solids.splice(i, 1);
+}
+</script>
+<style>
+#hud #left{display:none}
+#intro{position:fixed;inset:0;z-index:30;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:radial-gradient(circle at 50% 60%,#3a1d0c,#05080f 70%);color:#f6ecd2;text-align:center;animation:out .8s 4.6s forwards}
+#intro .sun{width:130px;height:65px;border-radius:130px 130px 0 0;background:linear-gradient(#ffe08a,#ff7b22);box-shadow:0 0 60px #ff9a30;animation:rise 2.4s ease-out both}
+#intro small{font-size:18px;letter-spacing:6px;opacity:0;animation:up 1s 1.2s forwards}
+#intro b{font-size:76px;color:#ffd36a;text-shadow:0 0 24px #ff9a30;opacity:0;animation:pop 1.4s 2s cubic-bezier(.2,1.6,.4,1) forwards}
+@keyframes rise{from{transform:translateY(90px);opacity:0}}
+@keyframes up{from{transform:translateY(24px)}to{opacity:1;transform:none}}
+@keyframes pop{from{transform:scale(.2) rotate(-12deg)}to{opacity:1;transform:none}}
+@keyframes out{to{opacity:0;visibility:hidden}}
+</style>
+<div id="intro"><div class="sun"></div><small>PRESENTED BY</small><b>𝓑𝓸𝓳𝓲𝓽𝓱</b></div>
+<script>
+{
+$('intro').onclick = () => $('intro').remove(); setTimeout(() => $('intro') && $('intro').remove(), 5600);
+// A village on the plain, away from the mountain
+const a = Math.atan2(0.6, 1) + 0.24, ux = Math.cos(a), uz = Math.sin(a);
+const at = (u, w) => [ux * u - uz * w, uz * u + ux * w], [cx, cz] = at(535, 0), face = Math.atan2(-ux, -uz);
+const m = new T.Matrix4(), v = new T.Vector3(), zero = new T.Matrix4().makeScale(0, 0, 0);
+const inside = (x, z) => Math.hypot(x - cx, z - cz) < 62 || (x * ux + z * uz > 430 && x * ux + z * uz < 535 && Math.abs(z * ux - x * uz) < 9);
+scene.children.forEach(o => { if (!o.isInstancedMesh) return; for (let i = 0; i < o.count; i++) { o.getMatrixAt(i, m); v.setFromMatrixPosition(m); if (inside(v.x, v.z)) o.setMatrixAt(i, zero); } o.instanceMatrix.needsUpdate = true; });
+for (let i = solids.length - 1; i >= 0; i--) if (inside(solids[i][0], solids[i][1])) solids.splice(i, 1);
+const flat = (w, d, color, u, s, y) => { const [x, z] = at(u, s); mesh(box(w, 0.1, d), color, x, y, z).rotation.y = face; };
+flat(8, 104, 0x8a6a48, 483, 0, 0.3); flat(84, 7, 0x8a6a48, 525, 0, 0.32);
+[-1, 1].forEach(side => { for (let i = 0; i < 3; i++) flat(20, 16, i % 2 ? 0x9fce3f : 0x7ab82e, 563, side * (13 + i * 22), 0.2); });
+for (let i = 0; i < 8; i++) { const [x, z] = at(510 + (i % 2) * 30, -36 + Math.floor(i / 2) * 24); house(x, z, i % 2 ? face : face + Math.PI, false); }
+const [wx, wz] = at(524, 8); mesh(cyl(1.6, 1.6, 1.2, 16), 0x9a948a, wx, 0.6, wz); mesh(cyl(1.3, 1.3, 1.25, 16), 0x2f7f9f, wx, 0.62, wz); solids.push([wx, wz, 1.7]);
+const tag = (text, x, y, z) => { const c = document.createElement('canvas'); c.width = 256; c.height = 64; const g = c.getContext('2d'); g.fillStyle = '#000b'; g.fillRect(0, 0, 256, 64); g.fillStyle = '#ffe08a'; g.font = '30px sans-serif'; g.textAlign = 'center'; g.fillText(text, 128, 43); const s = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(c) })); s.scale.set(4, 1, 1); s.position.set(x, y, z); scene.add(s); };
+// Sellers, each with their own goods: key, name, price, colour
+const sellers = [['water', 'වතුර', 40, 0x2aa8ff], ['torch', 'පන්දම', 150, 0xff8a1f], ['food', 'කෑම', 100, 0xc9872e], ['cap', 'තොප්පිය', 350, 0xd8342a], ['flower', 'මල්', 60, 0xff5fa2]].map(([key, name, price, color], i) => {
+  const [x, z] = at(530.5, -28 + i * 14), p = person(color); p.position.set(x, 0.35, z); p.rotation.y = face;
+  const [bx, bz] = at(528.8, -28 + i * 14); mesh(box(2.6, 0.9, 1), 0x8a5a2b, bx, 0.75, bz).rotation.y = face;
+  for (let k = 0; k < 6; k++) { const [gx, gz] = at(528.8, -28 + i * 14 - 1 + k * 0.4); mesh(cyl(0.12, 0.12, 0.45), color, gx, 1.43, gz); }
+  tag(name + ' · Rs. ' + price, bx, 3, bz); solids.push([bx, bz, 1.2]);
+  return { key, name, price, x: bx, z: bz };
+});
+const [gx, gz] = at(478, 0); tag('ගම →', gx, 4, gz);
+// A bought torch is carried in the hand and lights the night
+const held = new T.Group(); held.position.set(0, -0.66, 0.12); hero.arms[1].add(held); held.visible = false;
+mesh(cyl(0.035, 0.045, 0.55), 0x5a3a1c, 0, 0.15, 0, held); mesh(new T.ConeGeometry(0.09, 0.25, 8), 0, 0, 0.53, 0, held).material = new T.MeshBasicMaterial({ color: 0xffa424 });
+const light = new T.PointLight(0xffa040, 0, 25); scene.add(light);
+let act = null;
+addEventListener('keydown', e => { if (e.code === 'KeyE' && !e.repeat && playing && act) act(); });
+function shop() {
+  requestAnimationFrame(shop); act = null;
+  if (!S) return;
+  S.bag ??= {}; held.visible = !!(S.bag.torch && S.torchOn); light.intensity = held.visible && (S.time > 18 || S.time < 6) ? 1.8 : 0; light.position.set(hero.position.x, hero.position.y + 2, hero.position.z);
+  if (!playing || S.driving || flying) return;
+  const s = sellers.find(s => near(s.x, s.z, 3.5));
+  if (!s) return;
+  act = () => {
+    if (window.buy) return;
+    S.money ??= 1000; if (S.money < s.price) return say('සල්ලි මදි');
+    window.buy = { s, t: 0, done: () => {
+    S.money -= s.price; S.bag[s.key] = (S.bag[s.key] || 0) + 1;
+    if (s.key === 'water' || s.key === 'food') S.stam = 100; if (s.key === 'cap') S.warm = true;
+    say(s.name + ' ගත්තා! ඉතිරි Rs. ' + S.money);
+    } };
+  };
+  if (msgT <= 0) $('prompt').textContent = 'E: ' + s.name + ' ගන්න (Rs. ' + s.price + ')';
+}
+requestAnimationFrame(shop);
+}
+</script>
+<style>#bag{position:fixed;z-index:6;left:12px;top:60px;background:#1b0f08ee;border:2px solid #f2b84b;border-radius:12px;padding:12px;display:none;min-width:200px}#bag button{min-width:0;font-size:15px;padding:4px 10px;margin:4px 0}</style>
+<script>
+{
+// Old-time villager: bare chest, sarong and walking stick
+const skin = 0x9c6b45, hide = [0xf0f0f0, 0x7a3b1e, 0x3a271a, 0xfff4dc, 0xd8342a].map(c => mat(c)), cloth = 0xe9e4d4;
+hero.children.forEach(o => { if (!o.isMesh) return; if (hide.includes(o.material)) o.visible = false; if (o.material === mat(0x2f5f8f) || o.material === mat(0xf4f4f4)) o.material = mat(skin); if (o.material === mat(0x25262b)) o.material = mat(cloth); });
+[...hero.arms, ...hero.legs].forEach(g => g.traverse(o => { if (o.isMesh && (o.material === mat(0xf4f4f4) || o.material === mat(0x2b3a55))) o.material = mat(skin); }));
+mesh(cyl(0.19, 0.27, 0.74, 20), cloth, 0, 0.56, 0, hero).scale.z = 0.75;
+mesh(cyl(0.2, 0.2, 0.08, 20), 0x6a2d22, 0, 0.93, 0, hero).scale.z = 0.76;
+mesh(cyl(0.025, 0.03, 1.5), 0x5a3a1c, 0, -0.55, 0.16, hero.arms[0]);
+
+// Home in the village: the game starts inside it
+const a = Math.atan2(0.6, 1) + 0.24, ux = Math.cos(a), uz = Math.sin(a), H = [ux * 578, uz * 578];
+const home = new T.Group(); home.position.set(H[0], 0.3, H[1]); home.rotation.y = Math.atan2(-ux, -uz); scene.add(home);
+const part = (w, h, d, c, x, y, z, p = home) => mesh(box(w, h, d), c, x, y, z, p);
+part(9, 0.1, 9, 0x8a5a3a, 0, 0, 0); part(9, 3, 0.25, 0xe8d8b4, 0, 1.5, -4.5); part(0.25, 3, 9, 0xe8d8b4, -4.5, 1.5, 0); part(0.25, 3, 9, 0xe8d8b4, 4.5, 1.5, 0);
+part(3.5, 3, 0.25, 0xe8d8b4, -2.75, 1.5, 4.5); part(3.5, 3, 0.25, 0xe8d8b4, 2.75, 1.5, 4.5); part(2, 0.6, 0.25, 0xe8d8b4, 0, 2.7, 4.5);
+part(2.6, 0.5, 1.4, 0x6b4226, -2.8, 0.35, -3.2); part(2.4, 0.2, 1.2, 0xc0392b, -2.8, 0.7, -3.2); part(1.6, 0.12, 1, 0x6b4226, 2.8, 0.9, -3); part(0.15, 0.85, 0.15, 0x6b4226, 2.8, 0.45, -3);
+mesh(cyl(0.2, 0.25, 0.4), 0xb8862b, 2.8, 1.15, -3, home);
+const roof = mesh(cyl(0.1, 7.3, 2.6, 4), 0xa14a2a, 0, 4.3, 0, home); roof.rotation.y = Math.PI / 4;
+const pivot = new T.Group(); pivot.position.set(-1, 0, 4.5); home.add(pivot); part(2, 2.4, 0.15, 0x6a3a18, 1, 1.2, 0, pivot); part(0.12, 0.12, 0.1, 0xf2b84b, 1.7, 1.2, 0.13, pivot);
+const local = (x, z) => home.worldToLocal(V(x, 0.3, z)), within = p => Math.abs(p.x) < 4.5 && Math.abs(p.z) < 4.5;
+home.updateMatrixWorld();
+const move1 = move;
+move = (dx, dz) => {
+  if (!S.driving) { const p = local(S.x, S.z), q = local(S.x + dx, S.z + dz);
+    if (within(p) !== within(q) && !(Math.abs(q.x) < 0.85 && q.z > 3.5 && pivot.rotation.y > 1)) return; }
+  else if (within(local(S.x + dx * 8, S.z + dz * 8))) return;
+  move1(dx, dz);
+};
+const ng = newGame;
+newGame = route => { ng(route); S.driving = false; S.x = H[0] + ux * 2; S.z = H[1] + uz * 2; yaw = Math.atan2(ux, uz); S.torchOn = false; S.step = 1; say('දොර ළඟට ගියාම ඒක ඉබේම ඇරේවි'); };
+
+// Bag
+const names = { water: 'වතුර', torch: 'පන්දම', food: 'කෑම', cap: 'තොප්පිය', flower: 'මල්' };
+const bag = document.createElement('div'); bag.id = 'bag'; $('hud').appendChild(bag);
+const draw = () => {
+  const items = Object.entries(S.bag || {}).filter(e => e[1]), total = items.reduce((n, e) => n + e[1], 0);
+  bag.innerHTML = '<b>මගේ මල්ල</b><br>ගත්ත බඩු: ' + total + ' · Rs. ' + (S.money ?? 1000) + '<br>' + items.map(e => names[e[0]] + ' × ' + e[1]).join('<br>') + '<br>';
+  if (S.bag?.torch) { const b = document.createElement('button'); b.textContent = S.torchOn ? 'පන්දම අයින් කරන්න' : 'පන්දම අතට ගන්න'; b.onclick = () => { S.torchOn = !S.torchOn; draw(); }; bag.appendChild(b); }
+};
+const toggle = () => { if (!S || !playing) return; const open = bag.style.display !== 'block'; bag.style.display = open ? 'block' : 'none'; if (open) draw(); };
+const btn = document.createElement('button'); btn.className = 'pad'; btn.textContent = '👜'; btn.style.cssText = 'left:12px;top:8px'; btn.onclick = toggle; $('hud').appendChild(btn);
+addEventListener('keydown', e => { if (e.code === 'KeyB' && !e.repeat) toggle(); });
+
+// Paying and receiving, the door and the indoor camera
+const cash = new T.Mesh(box(0.35, 0.02, 0.18), new T.MeshBasicMaterial({ color: 0x35d06a })), goods = new T.Mesh(box(0.3, 0.3, 0.3), new T.MeshBasicMaterial()); scene.add(cash, goods);
+let last = performance.now();
+const render4 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  const now = performance.now(), dt = Math.min(0.1, (now - last) / 1000); last = now;
+  cash.visible = goods.visible = false;
+  if (S && playing) {
+    const b = window.buy;
+    if (b) {
+      for (const k in keys) keys[k] = false; b.t += dt;
+      const hand = V(S.x, hero.position.y + 1.1, S.z), till = V(b.s.x, 1.6, b.s.z), giving = b.t < 1.2;
+      hero.rotation.y = Math.atan2(b.s.x - S.x, b.s.z - S.z); hero.arms[1].rotation.x = -1.3;
+      const m = giving ? cash : goods; m.visible = true; goods.material.color.set(b.s.key === 'water' ? 0x2aa8ff : b.s.key === 'torch' ? 0xff8a1f : 0xd8a03a);
+      if (giving) cash.position.copy(hand).lerp(till, Math.min(1, b.t)); else goods.position.copy(till).lerp(hand, Math.min(1, b.t - 1.2));
+      if (b.t > 2.4) { b.done(); window.buy = null; if (bag.style.display === 'block') draw(); }
+    }
+    const p = local(S.x, S.z), inHome = !S.driving && !flying && within(p);
+    const open = !S.driving && Math.hypot(p.x, p.z - 4.5) < 2.8;
+    pivot.rotation.y += ((open ? 1.75 : 0) - pivot.rotation.y) * Math.min(1, dt * 4);
+    roof.visible = !inHome;
+    if (inHome) { cam.position.set(S.x + ux * 3.5, 6.5, S.z + uz * 3.5); cam.lookAt(S.x - ux, 1, S.z - uz); }
+  }
+  render4(s, cam);
+};
+}
+</script>
+<script>
+{
+// Taxi: comes to you, takes you to the car park, and waits until you get out
+const taxi = car.clone(); taxi.visible = false; scene.add(taxi);
+taxi.traverse(o => { if (o.material && o.material.color && o.material.color.getHex() === 0xd01f1f) { o.material = o.material.clone(); o.material.color.set(0xffc61a); } });
+mesh(box(0.9, 0.3, 0.45), 0xffffff, 0, 2.55, -0.5, taxi);
+const door = taxi.children[0].children.find(o => o.isGroup && Math.abs(o.position.x + 1.16) < 0.01);
+const a0 = Math.atan2(0.6, 1), av = a0 + 0.24;
+const polar = (r, a) => V(Math.cos(a) * r, 0, Math.sin(a) * r);
+let ride = null, last = performance.now();
+const clamp = v => Math.max(0, Math.min(1, v));
+const press = () => {
+  if (!S || !playing) return;
+  if (ride) { if (ride.state === 'wait') { ride.state = 'out'; ride.t = 0; } return; }
+  const r = Math.hypot(S.x, S.z);
+  if (S.driving || flying || r < 440) return say('Taxi එන්නේ ගමට විතරයි');
+  if (Math.hypot(S.x - Math.cos(av) * 578, S.z - Math.sin(av) * 578) < 6.5) return say('මුලින් ගෙදරින් එළියට යන්න');
+  const me = V(S.x, 0, S.z);
+  taxi.position.copy(polar(450, av)); taxi.visible = true;
+  ride = { state: 'come', t: 0, path: [polar(515, av), V(me.x + 2.6, 0, me.z + 2.6)] };
+  say('Taxi එක එනවා...');
+};
+const btn = document.createElement('button'); btn.className = 'pad'; btn.textContent = '🚕'; btn.style.cssText = 'left:76px;top:8px'; btn.onclick = press; $('hud').appendChild(btn);
+addEventListener('keydown', e => { if (e.repeat) return; if (e.code === 'KeyX' || (e.code === 'KeyE' && ride && ride.state === 'wait')) press(); });
+const follow = (dt, speed) => {
+  const to = ride.path[0]; if (!to) return true;
+  const dx = to.x - taxi.position.x, dz = to.z - taxi.position.z, d = Math.hypot(dx, dz), step = speed * dt;
+  if (d > 0.01) taxi.rotation.y = Math.atan2(dx, dz);
+  if (d <= step) { taxi.position.x = to.x; taxi.position.z = to.z; ride.path.shift(); } else { taxi.position.x += dx / d * step; taxi.position.z += dz / d * step; }
+  return !ride.path.length;
+};
+const render5 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  const now = performance.now(), dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (ride && S && playing) {
+    ride.t += dt;
+    taxi.position.y = height(taxi.position.x, taxi.position.z) + 0.2;
+    const h = taxi.rotation.y, side = (w, y) => V(taxi.position.x + Math.cos(h) * w, taxi.position.y + y, taxi.position.z - Math.sin(h) * w);
+    if (ride.state === 'come') { if (follow(dt, 24)) { ride.state = 'in'; ride.t = 0; ride.from = V(S.x, hero.position.y, S.z); } }
+    else {
+      for (const k in keys) keys[k] = false;
+      const chase = V(taxi.position.x - Math.sin(h) * 11, taxi.position.y + 5, taxi.position.z - Math.cos(h) * 11);
+      if (ride.state === 'in' || ride.state === 'out') {
+        const t = ride.t, going = ride.state === 'in', u = clamp((t - 0.7) / 1.2), outside = side(-2.4, 0), seat = side(-0.6, -0.3);
+        door.visible = true; door.rotation.y = 1.25 * (t < 2.2 ? clamp(t / 0.6) : clamp((2.8 - t) / 0.6));
+        hero.visible = !(going && t > 2.4); hero.position.copy(going ? ride.from : seat).lerp(going ? seat : outside, u);
+        hero.rotation.y = going ? h + 1.57 : h - 1.57; swing(hero, t * 9, u > 0 && u < 1 ? 0.6 : 0);
+        S.x = outside.x; S.z = outside.z;
+        cam.position.copy(side(-7, 3)); cam.lookAt(side(-1, 1));
+        if (t > 2.8) {
+          door.visible = false;
+          if (going) {
+            const pts = [polar(515, av), polar(427, av)]; for (let i = 1; i <= 20; i++) pts.push(polar(427, av + (a0 + 0.024 - av) * i / 20));
+            pts.push(V(Math.cos(a0) * 410 - Math.sin(a0) * 10, 0, Math.sin(a0) * 410 + Math.cos(a0) * 10));
+            ride.path = pts; ride.state = 'go'; S.money = (S.money ?? 1000) - 100;
+          } else { ride = null; S.step = Math.max(S.step, 1); yaw = h + Math.PI; }
+        }
+      } else {
+        hero.visible = false; S.x = taxi.position.x; S.z = taxi.position.z;
+        cam.position.copy(chase); cam.lookAt(taxi.position.x, taxi.position.y + 1, taxi.position.z);
+        if (ride.state === 'go' && follow(dt, 22)) { ride.state = 'wait'; say('Car park! බැසීමට 🚕 හෝ E ඔබන්න'); }
+        if (ride.state === 'wait') $('prompt').textContent = 'E / 🚕 : බැස යන්න';
+      }
+    }
+  }
+  render5(s, cam);
+};
+}
+</script>
+<script>
+{
+// Houses and shops stand level on stone foundations instead of floating or sinking on slopes
+const size = (o, w, h) => o.children.some(c => c.geometry && c.geometry.parameters && c.geometry.parameters.width === w && c.geometry.parameters.height === h);
+scene.children.slice().forEach(o => {
+  if (!o.isGroup) return;
+  const half = size(o, 7, 3.4) ? [3.8, 2.8] : size(o, 4, 1) ? [2.2, 1.6] : null;
+  if (!half) return;
+  const c = Math.cos(o.rotation.y), s = Math.sin(o.rotation.y), hs = [[-1, -1], [1, -1], [-1, 1], [1, 1], [0, 0]].map(([i, j]) => height(o.position.x + c * i * half[0] + s * j * half[1], o.position.z - s * i * half[0] + c * j * half[1]));
+  const top = Math.max(...hs), low = Math.min(...hs) - 0.6;
+  o.position.y = top;
+  if (top - low > 0.7) mesh(box(half[0] * 2, top - low, half[1] * 2), 0x8d877b, 0, (low - top) / 2, 0, o);
+});
+// Parked cars and the taxi lean with the ground, like the player's car
+const vehicles = scene.children.filter(o => { if (o === car || !o.isGroup) return false; let wheels = false; o.traverse(m => { if (m.geometry && m.geometry.parameters && m.geometry.parameters.radiusTop === 0.52) wheels = true; }); return wheels; });
+const render6 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  render6(s, cam);
+  vehicles.forEach(v => {
+    const h = v.rotation.y, p = v.position, fx = Math.sin(h) * 1.45, fz = Math.cos(h) * 1.45, sx = Math.cos(h) * 1.1, sz = -Math.sin(h) * 1.1;
+    const front = height(p.x + fx, p.z + fz), back = height(p.x - fx, p.z - fz), plus = height(p.x + sx, p.z + sz), minus = height(p.x - sx, p.z - sz);
+    const part = v.children[0].isGroup ? v.children[0] : v;
+    part.rotation.order = 'YXZ'; part.rotation.x = Math.atan((back - front) / 2.9); part.rotation.z = Math.atan((plus - minus) / 2.2);
+    if (part === v) v.position.y = (front + back) / 2 + 0.3; else part.position.y = (front + back) / 2 + 0.3 - p.y;
+  });
+};
+}
+</script>
+<script>
+{
+// The sarong widens with each step so the legs stay inside it
+const skirt = hero.children.find(o => o.geometry && o.geometry.parameters && o.geometry.parameters.radiusBottom === 0.27);
+const pos = skirt.geometry.attributes.position, base = pos.array.slice();
+hero.legs.forEach(l => l.children[0].material = mat(0xe9e4d4));
+const render7 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  const [l, r] = hero.legs, seated = l.rotation.x < -1 && r.rotation.x < -1;
+  skirt.visible = !seated;
+  const reach = 0.66 * Math.sin(Math.max(Math.abs(l.rotation.x), Math.abs(r.rotation.x))) + 0.14, k = Math.max(1, reach / 0.2);
+  for (let i = 0; i < pos.count; i++) { const t = (0.37 - base[i * 3 + 1]) / 0.74; pos.array[i * 3 + 2] = base[i * 3 + 2] * (1 + (k - 1) * t); }
+  pos.needsUpdate = true;
+  render7(s, cam);
+};
+}
+</script>
+<script>
+{
+// Footsteps, engine, door creak, cattle and auto save
+const beep = (f, len, vol, type = 'sine', to = f) => { if (!audio || $('sound').value !== 'On') return; const o = audio.createOscillator(), g = audio.createGain(), n = audio.currentTime; o.type = type; o.frequency.setValueAtTime(f, n); o.frequency.exponentialRampToValueAtTime(to, n + len); g.gain.setValueAtTime(vol, n); g.gain.exponentialRampToValueAtTime(0.001, n + len); o.connect(g).connect(audio.destination); o.start(); o.stop(n + len); };
+const a = Math.atan2(0.6, 1) + 0.24, ux = Math.cos(a), uz = Math.sin(a);
+const cows = Array.from({ length: 6 }, (_, i) => {
+  const g = new T.Group(); scene.add(g); const c = [0x8a5a3a, 0xe8e0d0, 0x3a2c24][i % 3];
+  mesh(box(0.8, 0.8, 1.6), c, 0, 1.1, 0, g); mesh(box(0.45, 0.45, 0.55), c, 0, 1.55, 1, g);
+  [-0.18, 0.18].forEach(x => mesh(new T.ConeGeometry(0.06, 0.3, 6), 0xf0e6c8, x, 1.92, 1, g));
+  [[-0.28, 0.6], [0.28, 0.6], [-0.28, -0.6], [0.28, -0.6]].forEach(([x, z]) => mesh(cyl(0.1, 0.08, 0.8), c, x, 0.4, z, g));
+  const u = 545 + (i % 3) * 14, w = (i < 3 ? -1 : 1) * (16 + i * 4);
+  return { g, x: ux * u - uz * w, z: uz * u + ux * w, p: i * 2 };
+});
+let stepT = 0, engineT = 0, saveT = 0, mooT = 5, wasNear = false, last = performance.now(), px = 0, pz = 0;
+function life() {
+  requestAnimationFrame(life);
+  const now = performance.now(), dt = Math.min(0.1, (now - last) / 1000), t = now / 1000; last = now;
+  cows.forEach(c => { const u = t * 0.08 + c.p; c.g.position.set(c.x + Math.cos(u) * 2.5, 0.2, c.z + Math.sin(u) * 2.5); c.g.rotation.y = Math.atan2(-Math.sin(u), Math.cos(u)); });
+  if (!S || !playing) return;
+  const moved = Math.hypot(S.x - px, S.z - pz); px = S.x; pz = S.z;
+  if (!S.driving && !flying && moved > 0.01 && moved < 1 && (stepT -= dt) < 0) { stepT = keys.ShiftLeft ? 0.28 : 0.45; beep(110, 0.09, 0.12, 'triangle', 50); }
+  if (S.driving && (engineT -= dt) < 0) { engineT = 0.12; beep(45 + Math.abs(speed) * 6, 0.16, 0.045, 'sawtooth'); }
+  const isNear = Math.hypot(S.x - ux * 573.5, S.z - uz * 573.5) < 2.8;
+  if (isNear && !wasNear) beep(300, 0.5, 0.06, 'square', 160); wasNear = isNear;
+  if ((mooT -= dt) < 0) { mooT = 9 + Math.random() * 10; if (cows.some(c => near(c.x, c.z, 40))) beep(170, 1.1, 0.09, 'sawtooth', 105); }
+  if ((saveT += dt) > 30) { saveT = 0; try { localStorage.setItem(load_key, JSON.stringify(S)); } catch (e) {} }
+}
+requestAnimationFrame(life);
+}
+</script>
+<script>
+{
+// Village life: paddy, farmers, villagers to talk to and a campfire
+const a = Math.atan2(0.6, 1) + 0.24, ux = Math.cos(a), uz = Math.sin(a), at = (u, w) => [ux * u - uz * w, uz * u + ux * w];
+const rice = new T.InstancedMesh(new T.ConeGeometry(0.22, 0.9, 4), mat(0xd8c84a), 700), d = new T.Object3D(); rice.frustumCulled = false; scene.add(rice);
+for (let i = 0; i < 700; i++) { const [x, z] = at(554 + Math.random() * 18, (i % 2 ? 1 : -1) * (7 + Math.random() * 62 * (i % 3) / 2)); d.position.set(x, 0.55, z); d.updateMatrix(); rice.setMatrixAt(i, d.matrix); }
+const farmers = [-40, -18, 20, 42].map((w, i) => { const g = person([0xc0552f, 0x3d7a8c, 0xf0e6d0, 0x1e9e55][i]); const [x, z] = at(561, w); g.position.set(x, 0.3, z); g.rotation.order = 'YXZ'; g.rotation.y = i * 2; mesh(new T.ConeGeometry(0.5, 0.25, 14), 0xd9b86a, 0, 2.02, 0, g); return g; });
+const talk = ['ආයුබෝවන්! කොහෙද ගමන?', 'ශ්‍රී පාදෙට යනවනම් වතුර අරන් යන්න.', 'මේ පාර අවුරුද්දේ අස්වැන්න හොඳයි.', 'රෑ වෙන්න කලින් පන්දමක් ගන්න.'];
+const folk = [0, 1, 2, 3].map(i => { const g = person([0xffffff, 0x8e24aa, 0x1f78d1, 0xfdd835][i]); const [x, z] = at(521.5, -30 + i * 19); g.position.set(x, 0.35, z); g.rotation.y = a + i; return { g, x, z, line: talk[i] }; });
+const [fx, fz] = at(517, 8);
+for (let i = 0; i < 4; i++) mesh(cyl(0.1, 0.1, 1.1), 0x5a3a1c, fx, 0.5, fz).rotation.set(1.3, i * 0.8, 0);
+const flame = new T.Mesh(new T.ConeGeometry(0.45, 1.2, 8), new T.MeshBasicMaterial({ color: 0xff8a1f, transparent: true, opacity: 0.9 })); flame.position.set(fx, 1, fz); scene.add(flame);
+let act = null;
+addEventListener('keydown', e => { if (e.code === 'KeyE' && !e.repeat && playing && act) act(); });
+function village() {
+  requestAnimationFrame(village); act = null;
+  const t = performance.now() / 1000;
+  farmers.forEach((g, i) => { g.rotation.x = Math.max(0, Math.sin(t * 1.4 + i)) * 0.7; });
+  flame.visible = !!S && (S.time > 18 || S.time < 6); flame.scale.y = 1 + Math.sin(t * 13) * 0.2;
+  if (!S || !playing || S.driving || flying) return;
+  const f = folk.find(f => near(f.x, f.z, 2.8));
+  if (f) { act = () => say(f.line); if (msgT <= 0) $('prompt').textContent = 'E: කතා කරන්න'; }
+}
+requestAnimationFrame(village);
+}
+</script>
+<script>
+{
+const a = Math.atan2(0.6, 1) + 0.24, ux = Math.cos(a), uz = Math.sin(a), at = (u, w) => [ux * u - uz * w, uz * u + ux * w];
+const lit = c => new T.MeshBasicMaterial({ color: c });
+const glow = (geo, c, x, y, z, p = scene) => { const m = new T.Mesh(geo, lit(c)); m.position.set(x, y, z); p.add(m); return m; };
+// Night: house windows, coloured bulbs, headlights and brake lights
+const night = [], bulb = new T.SphereGeometry(0.13, 6, 5);
+scene.children.slice().forEach(o => { if (o.isGroup && o.children.some(c => c.geometry?.parameters?.width === 7)) night.push(glow(box(2, 1, 0.05), 0xffd37a, 1.5, 1.8, 2.68, o)); });
+for (let i = 0; i < 60; i++) { const [x, z] = at(527.5, -30 + i); glow(bulb, [0xff3b3b, 0xffe13b, 0x3bff6a, 0x3bb5ff][i % 4], x, 3.6 - Math.abs(Math.sin(i * 0.5)) * 0.5, z); }
+[-0.65, 0.65].forEach(x => night.push(glow(new T.ConeGeometry(0.9, 6, 12, 1, true).rotateX(-1.5708), 0xfff3b0, x, 1, 5.4, car)));
+car.children.slice(-2).forEach(m => { m.material = m.material.clone(); m.material.transparent = true; m.material.opacity = 0.18; });
+const brake = [-0.65, 0.65].map(x => glow(box(0.5, 0.22, 0.14), 0xff2020, x, 1.05, -2.45, car));
+// Bus and tuk-tuk on the ring road
+const vehicle = (len, h, c, speed, start) => { const g = new T.Group(); scene.add(g); mesh(box(2.2, h, len), c, 0, 0.7 + h / 2, 0, g); mesh(box(2.25, h * 0.35, len * 0.85), 0x1b3444, 0, 0.7 + h * 0.72, 0, g); [-1.1, 1.1].forEach(x => [-0.35, 0.35].forEach(f => mesh(cyl(0.45, 0.45, 0.3, 12), 0x151515, x, 0.45, len * f, g).rotation.z = 1.5708)); return { g, speed, a: start }; };
+const traffic = [vehicle(7, 2.4, 0xd9342b, 0.022, a), vehicle(2.4, 1.5, 0x1e9e55, -0.035, a + 1)];
+// Signs, tea estate with pluckers, flowering trees, fallen leaves, smoke, fish, children
+const sign = (text, x, z) => { const c = document.createElement('canvas'); c.width = 256; c.height = 64; const g = c.getContext('2d'); g.fillStyle = '#14603a'; g.fillRect(0, 0, 256, 64); g.fillStyle = '#fff'; g.font = '30px sans-serif'; g.textAlign = 'center'; g.fillText(text, 128, 43); const s = new T.Sprite(new T.SpriteMaterial({ map: new T.CanvasTexture(c) })); s.scale.set(5, 1.25, 1); s.position.set(x, height(x, z) + 3.5, z); scene.add(s); mesh(cyl(0.1, 0.1, 3), 0x555555, x, height(x, z) + 1.5, z); };
+sign('ශ්‍රී පාදය →', ...at(445, 6)); sign('ගම →', ...at(445, -6));
+const many = (geo, c, n, f) => { const im = new T.InstancedMesh(geo, mat(c), n), d = new T.Object3D(); im.frustumCulled = false; for (let i = 0; i < n; i++) { const [x, y, z, s] = f(i); d.position.set(x, y, z); d.scale.setScalar(s); d.rotation.y = i; d.updateMatrix(); im.setMatrixAt(i, d.matrix); } scene.add(im); };
+const tea = i => at(470 + (i % 12) * 3.2, 75 + Math.floor(i / 12) * 2.4);
+many(new T.IcosahedronGeometry(0.8, 0), 0x2f8a34, 216, i => { const [x, z] = tea(i); return [x, 0.4, z, 1]; });
+for (let i = 0; i < 4; i++) { const [x, z] = tea(17 + i * 53), g = person(0xd8342a); g.position.set(x, 0, z + 1.2); mesh(cyl(0.3, 0.2, 0.45), 0xa9713d, 0, 1.2, -0.35, g); }
+many(new T.IcosahedronGeometry(1.5, 0), 0xe0283c, 120, i => { const r = 90 + Math.random() * 180, t = Math.random() * 6.283, x = Math.cos(t) * r, z = Math.sin(t) * r; return [x, height(x, z) + 3.5, z, pathDist(x, z) > 9 ? 1 : 0]; });
+many(new T.CircleGeometry(0.16, 5).rotateX(-1.5708), 0xc9872e, 500, () => { const [x, z] = at(440 + Math.random() * 95, Math.random() * 8 - 4); return [x, 0.4, z, 1]; });
+const smoke = Array.from({ length: 10 }, () => { const m = new T.Mesh(bulb, new T.MeshBasicMaterial({ color: 0xdddddd, transparent: true, opacity: 0.35 })); scene.add(m); return m; });
+const fish = Array.from({ length: 12 }, (_, i) => glow(new T.ConeGeometry(0.2, 0.8, 6).rotateX(1.5708), i % 2 ? 0xff7a1f : 0xc8d8e8, 0, 0.2, 0));
+const kids = [0, 1, 2].map(i => { const g = person([0x1f78d1, 0xfdd835, 0xff5fa2][i]); g.scale.setScalar(0.6); return g; });
+// Sit and horn buttons
+const button = (label, left, fn) => { const b = document.createElement('button'); b.className = 'pad'; b.textContent = label; b.style.cssText = 'left:' + left + 'px;top:70px'; b.onclick = fn; $('hud').appendChild(b); };
+let sitting = false, flash = 0, summit = null, last = performance.now(), prevSpeed = 0;
+hero.rotation.order = 'YXZ';
+const tone = (f, len, type) => { if (!audio || $('sound').value !== 'On') return; const o = audio.createOscillator(), g = audio.createGain(), n = audio.currentTime; o.type = type; o.frequency.value = f; g.gain.setValueAtTime(0.07, n); g.gain.exponentialRampToValueAtTime(0.001, n + len); o.connect(g).connect(audio.destination); o.start(); o.stop(n + len); };
+button('🪑', 12, () => sitting = !sitting); button('📣', 76, () => { tone(392, 0.6, 'square'); tone(494, 0.6, 'square'); });
+const dusk = new T.Color(0xff8c3a);
+const render8 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  const now = performance.now(), dt = Math.min(0.1, (now - last) / 1000), t = now / 1000; last = now;
+  const time = S && playing ? S.time : 9, dark = time > 18 || time < 6;
+  night.forEach(m => m.visible = dark && (m.parent !== car || S.driving));
+  const evening = Math.max(0, 1 - Math.abs(time - 17.8) / 1.2);
+  scene.background.lerp(dusk, evening * 0.7); scene.fog.color.lerp(dusk, evening * 0.6);
+  if ($('weather').value === 'Rain') { if (Math.random() < dt * 0.12) flash = 0.15; if (flash > 0 && (flash -= dt) > 0) scene.background.set(0xeef4ff); }
+  traffic.forEach(v => { v.a += v.speed * dt; v.g.position.set(Math.cos(v.a) * 427, 0.3, Math.sin(v.a) * 427); v.g.rotation.y = Math.atan2(-Math.sin(v.a) * v.speed, Math.cos(v.a) * v.speed); });
+  smoke.forEach((m, i) => { const f = (t * 0.25 + i / 10) % 1, [x, z] = at(529, -28); m.position.set(x + f * 1.5, 2 + f * 4, z); m.scale.setScalar(1 + f * 4); });
+  fish.forEach((m, i) => { const u = a - 0.3 + i * 0.05 + Math.sin(t * 0.4 + i) * 0.05, r = 436 + (i % 4) * 3; m.position.set(Math.cos(u) * r, 0.2 + Math.max(0, Math.sin(t * 2 + i * 3) - 0.9) * 8, Math.sin(u) * r); m.rotation.y = Math.atan2(-Math.sin(u) * Math.cos(t * 0.4 + i), Math.cos(u) * Math.cos(t * 0.4 + i)); });
+  kids.forEach((g, i) => { const u = t * 1.2 + i * 2.1, [x, z] = at(512 + Math.cos(u) * 4, -14 + Math.sin(u) * 4); g.rotation.y = Math.atan2(x - g.position.x, z - g.position.z); g.position.set(x, 0.3, z); swing(g, t * 10 + i, 0.8); });
+  if (S && playing) {
+    const spin = S.driving ? speed * dt * 2 : 0;
+    car.traverse(m => { const p = m.geometry?.parameters; if (p && (p.radiusTop === 0.52 || p.radiusTop === 0.3 || p.height === 0.08)) m.rotation.x += spin; });
+    brake.forEach(m => m.visible = S.driving && (keys.Space || Math.abs(speed) < Math.abs(prevSpeed) - 0.02)); prevSpeed = speed;
+    if (keys.KeyW || keys.KeyS || keys.KeyA || keys.KeyD || S.driving) sitting = false;
+    if (sitting) { hero.position.y -= 0.45; hero.legs.forEach(l => { l.rotation.x = -1.5; l.knee.rotation.x = 1.5; }); }
+    else if (!S.driving && height(S.x, S.z) > 40 && (keys.KeyW || keys.KeyS)) hero.rotation.x = 0.16; else hero.rotation.x = 0;
+    if (summit !== S) { S.trip = (S.trip || 0) + dt; if (near(0, 0, 24)) { summit = S; say('මුදුනට ආවා! ගතවුණු කාලය: විනාඩි ' + Math.ceil(S.trip / 60)); } }
+  }
+  render8(s, cam);
+};
+setInterval(() => { const h = S ? S.time : 9; if (playing && (h > 18.5 || h < 5)) { tone(4200, 0.08, 'sine'); tone(180, 0.2, 'triangle'); } }, 700);
+}
+</script>
+<script>
+{
+// Board any vehicle: drive the parked cars, ride the bus and tuk-tuk
+const has = (o, test) => o.children.some(c => c.geometry?.parameters && test(c.geometry.parameters));
+const buses = scene.children.filter(o => o.isGroup && has(o, p => p.width === 2.2 && (p.depth === 7 || p.depth === 2.4)));
+const parked = scene.children.filter(o => { if (o === car || !o.isGroup || buses.includes(o) || has(o, p => p.width === 0.9 && p.depth === 0.45)) return false; return has(o, p => p.radiusTop === 0.52); });
+let on = null, act = null;
+const swap = v => {
+  const old = { x: S.cx, z: S.cz, h: S.h }, mine = paint.color.getHex(), theirs = v.children[0].material.color.getHex();
+  v.traverse(m => { if (m.material?.color && m.material.color.getHex() === theirs) m.material.color.setHex(mine); });
+  paint.color.setHex(theirs);
+  S.cx = v.position.x; S.cz = v.position.z; S.h = v.rotation.y;
+  const solid = solids.find(s => Math.hypot(s[0] - S.cx, s[1] - S.cz) < 0.5);
+  if (solid) { solid[0] = old.x; solid[1] = old.z; }
+  v.position.set(old.x, height(old.x, old.z) + 0.25, old.z); v.rotation.y = old.h;
+  S.x = S.cx; S.z = S.cz; S.driving = true; speed = 0; yaw = S.h + Math.PI;
+};
+addEventListener('keydown', e => { if (e.code === 'KeyE' && !e.repeat && playing && act) act(); });
+const render9 = renderer.render.bind(renderer);
+renderer.render = (s, cam) => {
+  if (on && S && playing) {
+    for (const k in keys) keys[k] = false;
+    S.x = on.position.x; S.z = on.position.z; hero.visible = false;
+    const h = on.rotation.y;
+    cam.position.set(S.x - Math.sin(h) * 14, on.position.y + 7, S.z - Math.cos(h) * 14); cam.lookAt(S.x, on.position.y + 2, S.z);
+  }
+  render9(s, cam);
+};
+function board() {
+  requestAnimationFrame(board); act = null;
+  if (!S || !playing) return;
+  if (on) {
+    $('prompt').textContent = 'E: බසින්න';
+    act = () => { const r = Math.hypot(on.position.x, on.position.z); S.x = on.position.x * (1 - 3.5 / r); S.z = on.position.z * (1 - 3.5 / r); on = null; };
+    return;
+  }
+  if (S.driving || flying) return;
+  const bus = buses.find(v => near(v.position.x, v.position.z, 6)), v = parked.find(v => near(v.position.x, v.position.z, 4));
+  if (v) act = () => { if (!S.driving) swap(v); };
+  else if (bus) act = () => { if (!S.driving) on = bus; };
+  if (act) $('prompt').textContent = v ? 'E: මේ වාහනයට නගින්න' : 'E: බස් / tuk-tuk එකට නගින්න';
+}
+requestAnimationFrame(board);
+}
+</script>
+</body>
+</html>
